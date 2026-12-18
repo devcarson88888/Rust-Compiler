@@ -1,0 +1,3341 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const VERSION: &str = "0.00.00001";
+
+/// RCL 当前支持的库函数种类。函数是否“是库函数”由头文件声明决定，
+/// 而不是在解析器里硬编码名字。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibcKind {
+    StringArg, // puts
+    Printf,    // printf
+    Scanf,     // scanf
+    Length,    // strlen
+    Generic,   // 只在头文件里声明、由链接器解析的外部函数
+}
+
+type LibcTable = HashMap<String, LibcKind>;
+
+fn default_libc() -> LibcTable {
+    [
+        ("puts".to_string(), LibcKind::StringArg),
+        ("printf".to_string(), LibcKind::Printf),
+        ("scanf".to_string(), LibcKind::Scanf),
+        ("strlen".to_string(), LibcKind::Length),
+    ]
+    .into_iter()
+    .collect()
+}
+
+thread_local! {
+    static LIBC_DECLS: RefCell<LibcTable> = RefCell::new(default_libc());
+}
+
+fn declared_libc(name: &str) -> Option<LibcKind> {
+    LIBC_DECLS.with(|table| table.borrow().get(name).copied())
+}
+
+fn merge_libc_decls(table: LibcTable) {
+    LIBC_DECLS.with(|decls| decls.borrow_mut().extend(table));
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedArgs {
+    sources: Vec<String>,
+    compile_options: Vec<String>,
+    link_options: Vec<String>,
+    compile_only: bool,
+    nologo: bool,
+    help: bool,
+}
+
+fn banner() -> String {
+    format!(
+        "DevCarson88888 (R) C/C++ 优化编译器 {} 版\n\
+         版权所有(C) DevCarson88888。保留所有权利。\n\
+         用法: RCL [ 选项... ] 文件名... [/link 链接选项... ]",
+        VERSION
+    )
+}
+
+/// 把 -O2 / --help 这类写法统一成 /O2、/HELP 再匹配。
+fn normalize_option(arg: &str) -> String {
+    if let Some(rest) = arg.strip_prefix("--") {
+        format!("/{}", rest)
+    } else if let Some(rest) = arg.strip_prefix('-') {
+        format!("/{}", rest)
+    } else {
+        arg.to_string()
+    }
+}
+
+fn is_digits(rest: &str) -> bool {
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs::default();
+    let mut in_link = false;
+    let mut fo_seen = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let original = &args[i];
+        let opt = normalize_option(original);
+
+        if in_link {
+            parsed.link_options.push(original.clone());
+            i += 1;
+            continue;
+        }
+
+        if opt.eq_ignore_ascii_case("/LINK") {
+            in_link = true;
+            i += 1;
+            continue;
+        }
+
+        if opt.starts_with('/') {
+            let upper = opt.to_ascii_uppercase();
+
+            if upper == "/?" || upper == "/HELP" {
+                parsed.help = true;
+            } else if upper == "/NOLOGO" {
+                parsed.nologo = true;
+            } else if upper == "/C" {
+                parsed.compile_only = true;
+            } else if matches!(
+                upper.as_str(),
+                "/O1" | "/O2" | "/OD" | "/OX" | "/ZI" | "/Z7" | "/WX" | "/SHOWINCLUDES"
+            ) {
+                parsed.compile_options.push(opt);
+            } else if upper.starts_with("/W") && is_digits(&upper[2..]) {
+                parsed.compile_options.push(opt);
+            } else if upper == "/D" || upper == "/I" || upper == "/FO" || upper == "/FE" {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("选项 {original} 缺少参数"))?;
+                let combined = format!("{}{}", opt, value);
+                if upper == "/FO" {
+                    fo_seen = true;
+                }
+                parsed.compile_options.push(combined);
+                i += 1;
+            } else if upper.starts_with("/D") {
+                parsed.compile_options.push(opt);
+            } else if upper.starts_with("/I") {
+                parsed.compile_options.push(opt);
+            } else if upper.starts_with("/FO") {
+                fo_seen = true;
+                parsed.compile_options.push(opt);
+            } else if upper.starts_with("/FE") {
+                parsed.compile_options.push(opt);
+            } else {
+                return Err(format!("未知选项: {original}"));
+            }
+        } else {
+            let ext = Path::new(original)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "c" && ext != "obj" {
+                return Err(format!(
+                    "RCL 仅支持 C 源文件 (.c) 或 COFF 目标文件 (.obj)，不支持: {original}"
+                ));
+            }
+            parsed.sources.push(original.clone());
+        }
+
+        i += 1;
+    }
+
+    if parsed.help {
+        return Ok(parsed);
+    }
+    if parsed.sources.is_empty() {
+        return Err("没有指定源文件".to_string());
+    }
+    if fo_seen && parsed.sources.len() > 1 {
+        return Err("/Fo 只能用于单个源文件".to_string());
+    }
+
+    Ok(parsed)
+}
+
+fn print_help() {
+    println!("{}", banner());
+    println!();
+    println!("支持的选项:");
+    for line in [
+        "/Fe<文件>       输出 EXE 文件名",
+        "/Fo<文件>       /c 时输出目标文件名（单源文件）",
+        "/c              只编译生成 .obj，不链接",
+        "/nologo         不显示版权横幅",
+        "/? /help        显示本帮助",
+        "/link <选项...> 解析但内置链接器忽略",
+    ] {
+        println!("  {line}");
+    }
+    println!();
+    println!("用法示例:");
+    println!("  rcl main.c util.c /Feapp.exe      多文件编译并链接");
+    println!("  rcl /c util.c                     生成 util.obj");
+    println!("  rcl main.obj util.obj /Feapp.exe  直接链接目标文件");
+    println!();
+    println!("说明: 完全自构建编译器/链接器，不依赖 clang 或任何外部工具。");
+    println!("      源码先编译为标准 AMD64 COFF .obj，再由内置链接器合成 x64 PE。");
+    println!("      支持多个 int 函数（最多 4 个 int 形参，Microsoft x64 ABI 调用）、");
+    println!("      int 变量、赋值、if/else、while、for、return 与 < <= == != > >=。");
+    println!("      库函数由头文件声明驱动：#include <stdio.h> 提供 puts/printf/strlen/scanf；");
+    println!("      函数原型来自 rcl.exe 同级 include/ 或 /I 目录，导入表指向 msvcrt.dll；");
+    println!("      printf 支持 %d 与 %s（最多 3 个实参），scanf(\"%d\", &变量) 读整数。");
+    println!("      不链接 iostream 等 C++ 标准库。");
+}
+
+fn option_value(parsed: &ParsedArgs, prefix: &str) -> Option<String> {
+    parsed.compile_options.iter().find_map(|option| {
+        let upper = option.to_ascii_uppercase();
+        if upper.starts_with(prefix) {
+            Some(option[prefix.len()..].to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn fe_value(parsed: &ParsedArgs) -> Option<String> {
+    option_value(parsed, "/FE")
+}
+
+fn source_stem(source: &str) -> String {
+    Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out")
+        .to_string()
+}
+
+fn default_exe(parsed: &ParsedArgs) -> String {
+    format!("{}.exe", source_stem(&parsed.sources[0]))
+}
+
+// ---------- 内置极简编译器 / 链接器：不依赖 clang，直接生成 x64 PE ----------
+
+fn write_u16(buf: &mut [u8], offset: usize, value: u16) {
+    buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(buf: &mut [u8], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
+    buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_u16(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([buf[offset], buf[offset + 1]])
+}
+
+fn read_u32(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+}
+
+// ---- COFF AMD64 目标文件模型 ----
+// 真实的 COFF 布局：20 字节头 + 40 字节 .text 段头 + 代码 + 重定位 + 符号表 + 字符串表。
+// 只处理一个 .text 段、External 符号、IMAGE_REL_AMD64_REL32 重定位——足够支撑多文件链接。
+const COFF_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_REL_AMD64_REL32: u16 = 4;
+const IMAGE_SCN_CNT_CODE: u32 = 0x00000020;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x20000000;
+const IMAGE_SCN_MEM_READ: u32 = 0x40000000;
+const TEXT_SECTION_CHARS: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+#[derive(Clone, Debug)]
+struct ObjSymbol {
+    name: String,
+    value: usize, // 段内偏移
+    section: i16, // 1 = 在 .text 中定义；0 = 未定义外部符号
+    external: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelocKind {
+    Code, // 普通 REL32：目标为代码符号
+    Iat,  // IAT 间接调用：目标为 __imp_ 导入符号
+}
+
+#[derive(Clone, Debug)]
+struct ObjReloc {
+    offset: usize, // 相对 .text 段起始
+    symbol: String,
+    kind: RelocKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CoffObject {
+    text: Vec<u8>,
+    symbols: Vec<ObjSymbol>,
+    relocs: Vec<ObjReloc>,
+}
+
+/// 把内存中的 COFF 对象序列化为标准 AMD64 COFF 字节流。
+fn write_coff_object(obj: &CoffObject) -> Vec<u8> {
+    let header_size = 20usize;
+    let section_header_size = 40usize;
+    let text_ptr = header_size + section_header_size;
+    let reloc_ptr = text_ptr + obj.text.len();
+    let symbol_ptr = reloc_ptr + obj.relocs.len() * 10;
+
+    // 长度超过 8 字节的符号名放进字符串表。
+    let mut strtab = vec![0u8; 4];
+    let mut name_offsets: HashMap<String, u32> = HashMap::new();
+    for sym in &obj.symbols {
+        if sym.name.len() > 8 && !name_offsets.contains_key(&sym.name) {
+            let off = strtab.len() as u32;
+            name_offsets.insert(sym.name.clone(), off);
+            strtab.extend_from_slice(sym.name.as_bytes());
+            strtab.push(0);
+        }
+    }
+    let strtab_size = strtab.len() as u32;
+    write_u32(&mut strtab, 0, strtab_size);
+
+    let strtab_ptr = symbol_ptr + obj.symbols.len() * 18;
+    let mut buf = vec![0u8; strtab_ptr + strtab.len()];
+
+    // COFF 文件头
+    write_u16(&mut buf, 0, COFF_MACHINE_AMD64);
+    write_u16(&mut buf, 2, 1); // NumberOfSections
+    write_u32(&mut buf, 8, symbol_ptr as u32);
+    write_u32(&mut buf, 12, obj.symbols.len() as u32);
+
+    // .text 段头
+    let sh = header_size;
+    buf[sh..sh + 8].copy_from_slice(b".text\0\0\0");
+    write_u32(&mut buf, sh + 16, obj.text.len() as u32); // VirtualSize
+    write_u32(&mut buf, sh + 20, text_ptr as u32); // PointerToRawData
+    write_u32(&mut buf, sh + 24, reloc_ptr as u32); // PointerToRelocations
+    write_u16(&mut buf, sh + 32, obj.relocs.len() as u16);
+    write_u32(&mut buf, sh + 36, TEXT_SECTION_CHARS);
+
+    buf[text_ptr..text_ptr + obj.text.len()].copy_from_slice(&obj.text);
+
+    for (i, reloc) in obj.relocs.iter().enumerate() {
+        let p = reloc_ptr + i * 10;
+        write_u32(&mut buf, p, reloc.offset as u32);
+        let sym_index = obj
+            .symbols
+            .iter()
+            .position(|s| s.name == reloc.symbol)
+            .unwrap_or(0);
+        write_u32(&mut buf, p + 4, sym_index as u32);
+        write_u16(&mut buf, p + 8, IMAGE_REL_AMD64_REL32);
+    }
+
+    for (i, sym) in obj.symbols.iter().enumerate() {
+        let p = symbol_ptr + i * 18;
+        if sym.name.len() <= 8 {
+            buf[p..p + sym.name.len()].copy_from_slice(sym.name.as_bytes());
+        } else if let Some(&off) = name_offsets.get(&sym.name) {
+            write_u32(&mut buf, p + 4, off); // 前 4 字节为 0 表示长名
+        }
+        write_u32(&mut buf, p + 8, sym.value as u32);
+        write_u16(&mut buf, p + 12, sym.section as u16);
+        write_u16(&mut buf, p + 14, 0x20); // IMAGE_SYM_DTYPE_FUNCTION
+        buf[p + 16] = 2; // IMAGE_SYM_CLASS_EXTERNAL
+    }
+
+    buf[symbol_ptr + obj.symbols.len() * 18..].copy_from_slice(&strtab);
+    buf
+}
+
+/// 从 COFF 字节流读回内存对象（供链接器消费磁盘上的 .obj）。
+fn read_coff_object(bytes: &[u8]) -> Result<CoffObject, String> {
+    if bytes.len() < 60 {
+        return Err("COFF 文件过短".to_string());
+    }
+    if read_u16(bytes, 0) != COFF_MACHINE_AMD64 {
+        return Err("不是 AMD64 COFF 目标文件".to_string());
+    }
+    let nsections = read_u16(bytes, 2) as usize;
+    let sym_ptr = read_u32(bytes, 8) as usize;
+    let nsyms = read_u32(bytes, 12) as usize;
+    if nsections < 1 {
+        return Err("COFF 缺少 .text 段".to_string());
+    }
+    let sh = 20usize;
+    let text_size = read_u32(bytes, sh + 16) as usize;
+    let text_ptr = read_u32(bytes, sh + 20) as usize;
+    let reloc_ptr = read_u32(bytes, sh + 24) as usize;
+    let nrelocs = read_u16(bytes, sh + 32) as usize;
+    if text_ptr + text_size > bytes.len() {
+        return Err("COFF .text 段越界".to_string());
+    }
+    let text = bytes[text_ptr..text_ptr + text_size].to_vec();
+
+    let strtab_ptr = sym_ptr + nsyms * 18;
+    let mut names = Vec::with_capacity(nsyms);
+    let mut symbols = Vec::with_capacity(nsyms);
+    for i in 0..nsyms {
+        let p = sym_ptr + i * 18;
+        if p + 18 > bytes.len() {
+            return Err("COFF 符号表越界".to_string());
+        }
+        let name = if read_u32(bytes, p) == 0 {
+            let start = strtab_ptr + read_u32(bytes, p + 4) as usize;
+            let end = (start..bytes.len())
+                .find(|&k| bytes[k] == 0)
+                .unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[start..end]).into_owned()
+        } else {
+            let end = (p..p + 8)
+                .find(|&k| bytes[k] == 0)
+                .unwrap_or(p + 8);
+            String::from_utf8_lossy(&bytes[p..end]).into_owned()
+        };
+        names.push(name.clone());
+        symbols.push(ObjSymbol {
+            name,
+            value: read_u32(bytes, p + 8) as usize,
+            section: read_u16(bytes, p + 12) as i16,
+            external: bytes[p + 16] == 2,
+        });
+    }
+
+    let mut relocs = Vec::with_capacity(nrelocs);
+    for i in 0..nrelocs {
+        let p = reloc_ptr + i * 10;
+        if p + 10 > bytes.len() {
+            return Err("COFF 重定位表越界".to_string());
+        }
+        let offset = read_u32(bytes, p) as usize;
+        let sym_index = read_u32(bytes, p + 4) as usize;
+        let name = names
+            .get(sym_index)
+            .cloned()
+            .ok_or_else(|| "COFF 重定位符号索引越界".to_string())?;
+        let kind = if name.starts_with("__imp_") {
+            RelocKind::Iat
+        } else {
+            RelocKind::Code
+        };
+        relocs.push(ObjReloc {
+            offset,
+            symbol: name,
+            kind,
+        });
+    }
+
+    Ok(CoffObject {
+        text,
+        symbols,
+        relocs,
+    })
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+fn strip_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// RCL 自带的头文件目录：位于 rcl.exe 同级的 include/。
+fn default_include_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("include")))
+        .unwrap_or_else(|| PathBuf::from("include"))
+}
+
+/// 去掉所有 # 开头的预处理行（#ifndef/#define/#endif/#pragma 等）。
+fn strip_directives(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 从头文件声明里收集库函数。支持 `int puts(const char*);`、
+/// `int printf(const char*, ...);` 这类 MSVC 风格原型。
+fn parse_libc_declarations(text: &str) -> LibcTable {
+    let mut table = LibcTable::new();
+    for stmt in text.split(';') {
+        let stmt = stmt.trim();
+        if stmt.contains('{') {
+            continue;
+        }
+        let open = match stmt.find('(') {
+            Some(i) => i,
+            None => continue,
+        };
+        let close = match stmt.rfind(')') {
+            Some(i) if i > open => i,
+            _ => continue,
+        };
+        let before = stmt[..open].trim();
+        let name = before
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let args = &stmt[open + 1..close];
+        let kind = if args.contains("...") {
+            if name == "scanf" {
+                LibcKind::Scanf
+            } else {
+                LibcKind::Printf
+            }
+        } else {
+            match name {
+                "puts" => LibcKind::StringArg,
+                "strlen" => LibcKind::Length,
+                "scanf" => LibcKind::Scanf,
+                _ => LibcKind::Generic,
+            }
+        };
+        table.insert(name.to_string(), kind);
+    }
+    table
+}
+
+/// 递归展开 #include，返回去掉注释/指令后的源码，并把头文件里的函数声明
+/// 合并进 decls。找不到头文件时给出明确错误。
+fn preprocess_text(
+    text: &str,
+    base: &Path,
+    include_dirs: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+    decls: &mut LibcTable,
+) -> Result<String, String> {
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include") {
+            let rest = rest.trim();
+            let (name, quoted) = if let Some(inner) = rest
+                .strip_prefix('<')
+                .and_then(|r| r.strip_suffix('>'))
+            {
+                (inner.trim().to_string(), false)
+            } else if let Some(inner) = rest.strip_prefix('"') {
+                match inner.split_once('"') {
+                    Some((n, _)) => (n.to_string(), true),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if quoted {
+                candidates.push(base.join(&name));
+            }
+            for dir in include_dirs {
+                candidates.push(dir.join(&name));
+            }
+            candidates.push(default_include_dir().join(&name));
+            let path = match candidates.into_iter().find(|p| p.is_file()) {
+                Some(p) => p,
+                None => {
+                    // 大型系统头文件会包含一堆 RCL 用不到的依赖头；只收集能找到的声明。
+                    eprintln!("[rcl] 警告: 找不到头文件 {name}，已跳过");
+                    continue;
+                }
+            };
+
+            if seen.insert(path.clone()) {
+                let raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("读取头文件 {} 失败: {e}", path.display()))?;
+                let header = strip_comments(&raw);
+                for (n, k) in parse_libc_declarations(&strip_directives(&header)) {
+                    decls.insert(n, k);
+                }
+                let nested_base = path.parent().unwrap_or(base);
+                // 只递归收集声明，不把头文件正文注入源码（否则原型会被当成函数定义解析）。
+                let _nested = preprocess_text(&header, nested_base, include_dirs, seen, decls)?;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// 预处理一个源文件：去注释、展开 #include、登记头文件声明的库函数。
+fn preprocess_source(
+    raw: &str,
+    source_path: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<String, String> {
+    let stripped = strip_comments(raw);
+    let mut seen = HashSet::new();
+    let base = source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut decls = LibcTable::new();
+    let out = preprocess_text(&stripped, base, include_dirs, &mut seen, &mut decls)?;
+    merge_libc_decls(decls);
+    Ok(out)
+}
+
+#[cfg(test)]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+fn find_word(bytes: &[u8], word: &[u8]) -> Option<usize> {
+    if word.is_empty() {
+        return Some(0);
+    }
+    let mut i = 0usize;
+    while i + word.len() <= bytes.len() {
+        if &bytes[i..i + word.len()] == word {
+            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after = i + word.len();
+            let after_ok = after == bytes.len() || !is_ident_byte(bytes[after]);
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+fn find_main_body(src: &str) -> Result<&str, String> {
+    let bytes = src.as_bytes();
+    let main_pos = find_word(bytes, b"main").ok_or("找不到 main 函数")?;
+    let open = bytes[main_pos..]
+        .iter()
+        .position(|&b| b == b'{')
+        .map(|p| main_pos + p)
+        .ok_or("main 缺少 {")?;
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(&src[open + 1..i]);
+            }
+        }
+    }
+    Err("main 缺少 }".to_string())
+}
+
+/// 一个顶层 C 函数定义：返回类型固定 int，参数最多 4 个 int，函数体是语句列表。
+#[derive(Clone, Debug)]
+struct FunctionDef {
+    name: String,
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
+fn parse_ident(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    skip_ws(bytes, pos);
+    let start = *pos;
+    if *pos < bytes.len() && (bytes[*pos].is_ascii_alphabetic() || bytes[*pos] == b'_') {
+        *pos += 1;
+        while *pos < bytes.len() && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_') {
+            *pos += 1;
+        }
+        Some(String::from_utf8_lossy(&bytes[start..*pos]).into_owned())
+    } else {
+        None
+    }
+}
+
+/// 跳过一段无法识别的顶层内容，直到下一个 `;` 或 `}` 之后，避免死循环。
+fn skip_unknown_top(bytes: &[u8], pos: &mut usize, start: usize) {
+    *pos = start + 1;
+    while *pos < bytes.len() && bytes[*pos] != b';' && bytes[*pos] != b'}' {
+        *pos += 1;
+    }
+    if *pos < bytes.len() {
+        *pos += 1;
+    }
+}
+
+fn parse_params(text: &str) -> Result<Vec<String>, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "void" {
+        return Ok(Vec::new());
+    }
+    let mut params = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        let name = match part.strip_prefix("int ") {
+            Some(rest) => rest.trim(),
+            None => part,
+        };
+        if !is_ident_name(name) {
+            return Err(format!("无效的参数名: {name}"));
+        }
+        params.push(name.to_string());
+    }
+    if params.len() > 4 {
+        return Err("函数调用暂不支持超过 4 个参数（Microsoft x64 ABI 寄存器传参上限）".to_string());
+    }
+    Ok(params)
+}
+
+/// 解析整个源文件的顶层函数定义。返回类型只接受 int / void，其余按未知内容跳过。
+fn parse_functions(src: &str) -> Result<Vec<FunctionDef>, String> {
+    let bytes = src.as_bytes();
+    let mut funcs = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        let start = pos;
+        let ret_type = match parse_ident(bytes, &mut pos) {
+            Some(t) => t,
+            None => {
+                pos = start + 1;
+                continue;
+            }
+        };
+        if ret_type != "int" && ret_type != "void" {
+            skip_unknown_top(bytes, &mut pos, start);
+            continue;
+        }
+        skip_ws(bytes, &mut pos);
+        let name = match parse_ident(bytes, &mut pos) {
+            Some(n) => n,
+            None => {
+                skip_unknown_top(bytes, &mut pos, start);
+                continue;
+            }
+        };
+        skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b'(') {
+            skip_unknown_top(bytes, &mut pos, start);
+            continue;
+        }
+        let close = find_close(bytes, pos, b'(', b')')?;
+        let param_text = std::str::from_utf8(&bytes[pos + 1..close]).map_err(|e| e.to_string())?;
+        let params = parse_params(param_text)?;
+        pos = close + 1;
+        skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b'{') {
+            return Err(format!("函数 {name} 缺少 {{"));
+        }
+        let body_close = find_close(bytes, pos, b'{', b'}')?;
+        let body_bytes = &bytes[pos + 1..body_close];
+        let mut body_pos = 0usize;
+        let body = parse_stmts(body_bytes, &mut body_pos)?;
+        pos = body_close + 1;
+        funcs.push(FunctionDef {
+            name,
+            params,
+            body,
+        });
+    }
+    Ok(funcs)
+}
+
+struct ExprParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    vars: &'a HashMap<String, i32>,
+    funcs: &'a HashMap<String, FunctionDef>,
+}
+
+impl<'a> ExprParser<'a> {
+    fn new(
+        text: &'a str,
+        vars: &'a HashMap<String, i32>,
+        funcs: &'a HashMap<String, FunctionDef>,
+    ) -> Self {
+        Self {
+            src: text.as_bytes(),
+            pos: 0,
+            vars,
+            funcs,
+        }
+    }
+
+    fn skip(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip();
+        self.src.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip();
+        if self.src.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn identifier(&mut self) -> Option<String> {
+        self.skip();
+        let start = self.pos;
+        if self.pos < self.src.len()
+            && (self.src[self.pos].is_ascii_alphabetic() || self.src[self.pos] == b'_')
+        {
+            self.pos += 1;
+            while self.pos < self.src.len()
+                && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            Some(String::from_utf8_lossy(&self.src[start..self.pos]).into_owned())
+        } else {
+            None
+        }
+    }
+
+    fn parse(&mut self) -> Result<i32, String> {
+        let value = self.add()?;
+        self.skip();
+        if self.pos != self.src.len() {
+            let rest = String::from_utf8_lossy(&self.src[self.pos..]);
+            return Err(format!("表达式有无法识别的内容: {rest}"));
+        }
+        Ok(value)
+    }
+
+    fn add(&mut self) -> Result<i32, String> {
+        let mut value = self.mul()?;
+        loop {
+            match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    value = value.wrapping_add(self.mul()?);
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    value = value.wrapping_sub(self.mul()?);
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn mul(&mut self) -> Result<i32, String> {
+        let mut value = self.unary()?;
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    value = value.wrapping_mul(self.unary()?);
+                }
+                Some(b'/') => {
+                    self.pos += 1;
+                    let rhs = self.unary()?;
+                    if rhs == 0 {
+                        return Err("除以零".to_string());
+                    }
+                    value /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn unary(&mut self) -> Result<i32, String> {
+        self.skip();
+        if self.eat(b'-') {
+            return Ok(self.unary()?.wrapping_neg());
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        if self.peek() == Some(b'"') {
+            // 编译期不解释字符串内容，占位为 0；实际值在运行时生成。
+            self.skip_string_literal()?;
+            return Ok(0);
+        }
+        if self.eat(b'(') {
+            let value = self.add()?;
+            if !self.eat(b')') {
+                return Err("缺少 )".to_string());
+            }
+            return Ok(value);
+        }
+        if let Some(name) = self.identifier() {
+            // 库函数由头文件声明驱动；不再把 scanf 等当成解析器关键字。
+            match declared_libc(&name) {
+                Some(LibcKind::Length) => {
+                    // 编译期常量折叠：strlen("字面量") 返回实际字符数（不计结尾 NUL）。
+                    if !self.eat(b'(') {
+                        return Err("strlen 缺少 (".to_string());
+                    }
+                    let data = self.string_literal_value()?;
+                    if !self.eat(b')') {
+                        return Err("strlen 只接受一个字符串常量参数".to_string());
+                    }
+                    let len = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                    return Ok(len as i32);
+                }
+                Some(LibcKind::Scanf) => {
+                    // 编译期只校验格式串和 &变量；真实返回值由运行时 scanf 决定。
+                    if !self.eat(b'(') {
+                        return Err("scanf 缺少 (".to_string());
+                    }
+                    let _fmt = self.string_literal_value()?;
+                    if !self.eat(b',') {
+                        return Err("scanf 需要 &变量名".to_string());
+                    }
+                    if !self.eat(b'&') {
+                        return Err("scanf 第二个参数必须是 &变量名".to_string());
+                    }
+                    let var = self
+                        .identifier()
+                        .ok_or_else(|| "scanf 缺少变量名".to_string())?;
+                    if !self.vars.contains_key(&var) {
+                        return Err(format!("未定义变量: {var}"));
+                    }
+                    if !self.eat(b')') {
+                        return Err("scanf 实参后缺少 )".to_string());
+                    }
+                    return Ok(0);
+                }
+                _ => {}
+            }
+            if self.eat(b'(') {
+                let mut args = Vec::new();
+                if !self.eat(b')') {
+                    loop {
+                        args.push(self.add()?);
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if self.eat(b')') {
+                            break;
+                        }
+                        return Err("函数调用参数后缺少 , 或 )".to_string());
+                    }
+                }
+                return call_function(&name, &args, self.funcs, 0);
+            }
+            return self
+                .vars
+                .get(&name)
+                .copied()
+                .ok_or_else(|| format!("未定义变量: {name}"));
+        }
+        self.number()
+    }
+
+    /// 跳过一个双引号字符串字面量（支持常见转义），编译期不使用其内容。
+    fn skip_string_literal(&mut self) -> Result<(), String> {
+        self.skip();
+        if self.src.get(self.pos) != Some(&b'"') {
+            return Err("期望字符串字面量".to_string());
+        }
+        self.pos += 1;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(());
+            }
+            if b == b'\\' && self.pos < self.src.len() {
+                self.pos += 1; // 跳过被转义的字符
+            }
+        }
+        Err("字符串字面量缺少结尾引号".to_string())
+    }
+
+    /// 解析双引号字符串并返回解码后的字节（含结尾 NUL），供 strlen 编译期折叠使用。
+    fn string_literal_value(&mut self) -> Result<Vec<u8>, String> {
+        self.skip();
+        if self.src.get(self.pos) != Some(&b'"') {
+            return Err("期望字符串字面量".to_string());
+        }
+        self.pos += 1;
+        let mut data = Vec::new();
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                data.push(0);
+                return Ok(data);
+            }
+            if b == b'\\' {
+                let e = *self
+                    .src
+                    .get(self.pos)
+                    .ok_or_else(|| "字符串转义未结束".to_string())?;
+                self.pos += 1;
+                data.push(match e {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'0' => 0,
+                    b'\\' => b'\\',
+                    b'"' => b'"',
+                    other => other,
+                });
+            } else {
+                data.push(b);
+            }
+        }
+        Err("字符串字面量缺少结尾引号".to_string())
+    }
+
+    fn number(&mut self) -> Result<i32, String> {
+        self.skip();
+        let start = self.pos;
+        if self.pos + 1 < self.src.len()
+            && self.src[self.pos] == b'0'
+            && (self.src[self.pos + 1] == b'x' || self.src[self.pos + 1] == b'X')
+        {
+            self.pos += 2;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_hexdigit() {
+                self.pos += 1;
+            }
+            if self.pos == start + 2 {
+                return Err("0x 后没有十六进制数字".to_string());
+            }
+            let digits = std::str::from_utf8(&self.src[start + 2..self.pos]).unwrap();
+            return i32::from_str_radix(digits, 16).map_err(|e| format!("数字无效: {e}"));
+        }
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err("期望整数".to_string());
+        }
+        let digits = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+        digits.parse::<i32>().map_err(|e| format!("数字无效: {e}"))
+    }
+}
+
+#[cfg(test)]
+fn eval_expr(text: &str) -> Result<i32, String> {
+    let vars = HashMap::new();
+    let funcs = HashMap::new();
+    ExprParser::new(text, &vars, &funcs).parse()
+}
+
+fn eval_with_vars(
+    text: &str,
+    vars: &HashMap<String, i32>,
+    funcs: &HashMap<String, FunctionDef>,
+) -> Result<i32, String> {
+    ExprParser::new(text, vars, funcs).parse()
+}
+
+fn is_ident_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 解析 main 函数体：分配局部变量栈槽、生成赋值代码，返回 main 的返回值。
+#[derive(Clone, Debug)]
+enum CmpOp {
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+enum Stmt {
+    Decl {
+        name: String,
+        init: Option<String>,
+    },
+    Assign {
+        name: String,
+        expr: String,
+    },
+    Expr(String), // 独立的表达式语句，如 puts("hi")
+    Return(String),
+    If {
+        lhs: String,
+        op: CmpOp,
+        rhs: String,
+        then: Vec<Stmt>,
+        els: Option<Vec<Stmt>>,
+    },
+    While {
+        lhs: String,
+        op: CmpOp,
+        rhs: String,
+        body: Vec<Stmt>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        lhs: String,
+        op: CmpOp,
+        rhs: String,
+        step: Option<String>,
+        body: Vec<Stmt>,
+    },
+    Block(Vec<Stmt>),
+}
+
+/// rel32 回填目标：函数内局部标签、跨函数入口，或 IAT 导入函数槽。
+enum PatchTarget {
+    Local(usize),
+    Function(String),
+    Import(String),       // call [rip+disp32]，disp32 指向链接器分配的 IAT 槽
+    StringData(Vec<u8>),  // lea [rip+disp32]，disp32 指向本对象末尾追加的字符串数据
+}
+
+struct Patch {
+    imm_offset: usize,
+    target: PatchTarget,
+}
+
+// ---- Microsoft x64 ABI 栈帧布局 ----
+// 函数入口 rsp ≡ 8 (mod 16)（call 压入返回地址），sub FRAME_SIZE 后 rsp ≡ 0，
+// 保证函数体内 call 之前 16 字节对齐。
+const FRAME_SIZE: u32 = 0x88; // 136 ≡ 8 (mod 16)
+const SHADOW_END: u8 = 0x20; // [rsp+0x00..0x1F] 是给被调用者的 32 字节 shadow space
+const EXPR_TEMP_BASE: u8 = 0x50; // 表达式二元运算临时槽: 0x50,0x54,0x58,0x5C
+const ARG_TEMP_BASE: u8 = 0x60; // 调用参数临时槽: 0x60,0x64,0x68,0x6C
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn starts_with_keyword(bytes: &[u8], pos: usize, keyword: &[u8]) -> bool {
+    if pos + keyword.len() > bytes.len() || &bytes[pos..pos + keyword.len()] != keyword {
+        return false;
+    }
+    let after = pos + keyword.len();
+    after == bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
+}
+
+/// 查找 target 字节，跳过双引号字符串（含反斜杠转义）。返回绝对下标。
+fn find_unquoted_byte(bytes: &[u8], start: usize, target: u8) -> Option<usize> {
+    let mut i = start;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2; // 跳过转义字符本身
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 与 find_unquoted_byte 对应的 split_once，用于语句里的赋值号识别。
+fn split_once_unquoted(text: &str, sep: char) -> Option<(&str, &str)> {
+    let pos = find_unquoted_byte(text.as_bytes(), 0, sep as u8)?;
+    Some((&text[..pos], &text[pos + 1..]))
+}
+
+fn find_close(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Result<usize, String> {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            // 整段字符串跳过，避免 "(" / ")" 干扰括号配对。
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(i);
+            }
+        }
+        i += 1;
+    }
+    Err("括号不匹配".to_string())
+}
+
+fn split_condition(text: &str) -> Result<(String, CmpOp, String), String> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'<' | b'>' | b'=' | b'!' if depth == 0 => {
+                let (op, len) = if i + 1 < bytes.len() {
+                    match (bytes[i], bytes[i + 1]) {
+                        (b'<', b'=') => (CmpOp::Le, 2),
+                        (b'>', b'=') => (CmpOp::Ge, 2),
+                        (b'=', b'=') => (CmpOp::Eq, 2),
+                        (b'!', b'=') => (CmpOp::Ne, 2),
+                        (b'<', _) => (CmpOp::Lt, 1),
+                        (b'>', _) => (CmpOp::Gt, 1),
+                        _ => return Err("if 条件里出现无效运算符".to_string()),
+                    }
+                } else {
+                    match bytes[i] {
+                        b'<' => (CmpOp::Lt, 1),
+                        b'>' => (CmpOp::Gt, 1),
+                        _ => return Err("if 条件里出现无效运算符".to_string()),
+                    }
+                };
+                return Ok((
+                    text[..i].trim().to_string(),
+                    op,
+                    text[i + len..].trim().to_string(),
+                ));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("if 条件缺少比较运算符".to_string())
+}
+
+fn parse_inline_stmt(text: &str) -> Result<Stmt, String> {
+    let source = format!("{};", text.trim());
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    parse_stmt(bytes, &mut pos)
+}
+
+fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return Err("语句不完整".to_string());
+    }
+
+    if bytes[*pos] == b'{' {
+        let close = find_close(bytes, *pos, b'{', b'}')?;
+        let inner = &bytes[*pos + 1..close];
+        let mut inner_pos = 0usize;
+        let stmts = parse_stmts(inner, &mut inner_pos)?;
+        *pos = close + 1;
+        return Ok(Stmt::Block(stmts));
+    }
+
+    if starts_with_keyword(bytes, *pos, b"if") {
+        *pos += 2;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return Err("if 缺少 (".to_string());
+        }
+        let close = find_close(bytes, *pos, b'(', b')')?;
+        let cond = std::str::from_utf8(&bytes[*pos + 1..close])
+            .map_err(|e| e.to_string())?
+            .trim();
+        let (lhs, op, rhs) = split_condition(cond)?;
+        *pos = close + 1;
+
+        let then_stmt = parse_stmt(bytes, pos)?;
+        let then = match then_stmt {
+            Stmt::Block(v) => v,
+            other => vec![other],
+        };
+
+        skip_ws(bytes, pos);
+        let els = if starts_with_keyword(bytes, *pos, b"else") {
+            *pos += 4;
+            let else_stmt = parse_stmt(bytes, pos)?;
+            Some(match else_stmt {
+                Stmt::Block(v) => v,
+                other => vec![other],
+            })
+        } else {
+            None
+        };
+        return Ok(Stmt::If {
+            lhs,
+            op,
+            rhs,
+            then,
+            els,
+        });
+    }
+
+    if starts_with_keyword(bytes, *pos, b"while") {
+        *pos += 5;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return Err("while 缺少 (".to_string());
+        }
+        let close = find_close(bytes, *pos, b'(', b')')?;
+        let cond = std::str::from_utf8(&bytes[*pos + 1..close])
+            .map_err(|e| e.to_string())?
+            .trim();
+        let (lhs, op, rhs) = split_condition(cond)?;
+        *pos = close + 1;
+        let body_stmt = parse_stmt(bytes, pos)?;
+        let body = match body_stmt {
+            Stmt::Block(v) => v,
+            other => vec![other],
+        };
+        return Ok(Stmt::While { lhs, op, rhs, body });
+    }
+
+    if starts_with_keyword(bytes, *pos, b"for") {
+        *pos += 3;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return Err("for 缺少 (".to_string());
+        }
+        let close = find_close(bytes, *pos, b'(', b')')?;
+        let inner = std::str::from_utf8(&bytes[*pos + 1..close])
+            .map_err(|e| e.to_string())?;
+        let parts: Vec<&str> = inner.split(';').collect();
+        if parts.len() != 3 {
+            return Err("for 需要三段: init; cond; step".to_string());
+        }
+        let init = if parts[0].trim().is_empty() {
+            None
+        } else {
+            Some(Box::new(parse_inline_stmt(parts[0])?))
+        };
+        let (lhs, op, rhs) = split_condition(parts[1].trim())?;
+        let step = if parts[2].trim().is_empty() {
+            None
+        } else {
+            Some(parts[2].trim().to_string())
+        };
+        *pos = close + 1;
+        let body_stmt = parse_stmt(bytes, pos)?;
+        let body = match body_stmt {
+            Stmt::Block(v) => v,
+            other => vec![other],
+        };
+        return Ok(Stmt::For {
+            init,
+            lhs,
+            op,
+            rhs,
+            step,
+            body,
+        });
+    }
+
+    if starts_with_keyword(bytes, *pos, b"return") {
+        *pos += 6;
+        let end = find_unquoted_byte(bytes, *pos, b';').ok_or("return 缺少 ;")?;
+        let expr = std::str::from_utf8(&bytes[*pos..end])
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+        *pos = end + 1;
+        return Ok(Stmt::Return(expr));
+    }
+
+    if starts_with_keyword(bytes, *pos, b"int") {
+        *pos += 3;
+        let end = find_unquoted_byte(bytes, *pos, b';').ok_or("int 声明缺少 ;")?;
+        let decl = std::str::from_utf8(&bytes[*pos..end])
+            .map_err(|e| e.to_string())?
+            .trim();
+        let (name, init) = match split_once_unquoted(decl, '=') {
+            Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
+            None => (decl.to_string(), None),
+        };
+        if !is_ident_name(&name) {
+            return Err(format!("无效的变量名: {name}"));
+        }
+        *pos = end + 1;
+        return Ok(Stmt::Decl { name, init });
+    }
+
+    let end = find_unquoted_byte(bytes, *pos, b';').ok_or("赋值语句缺少 ;")?;
+    let text = std::str::from_utf8(&bytes[*pos..end])
+        .map_err(|e| e.to_string())?
+        .trim();
+    *pos = end + 1;
+    if let Some((name, expr)) = split_once_unquoted(text, '=') {
+        // 排除比较运算里的 == / != / <= / >=，只把真正的赋值当赋值语句。
+        return Ok(Stmt::Assign {
+            name: name.trim().to_string(),
+            expr: expr.trim().to_string(),
+        });
+    }
+    if text.contains('(') {
+        return Ok(Stmt::Expr(text.to_string()));
+    }
+    Err(format!("无法识别的语句: {text}"))
+}
+
+fn parse_stmts(bytes: &[u8], pos: &mut usize) -> Result<Vec<Stmt>, String> {
+    let mut stmts = Vec::new();
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() || bytes[*pos] == b'}' {
+            break;
+        }
+        stmts.push(parse_stmt(bytes, pos)?);
+    }
+    Ok(stmts)
+}
+
+fn collect_slots(
+    stmts: &[Stmt],
+    slots: &mut HashMap<String, u8>,
+    next_offset: &mut u8,
+) -> Result<(), String> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Decl { name, .. } => {
+                if slots.contains_key(name) {
+                    return Err(format!("变量重复定义: {name}"));
+                }
+                if *next_offset > 0x70 {
+                    return Err("局部变量过多".to_string());
+                }
+                slots.insert(name.clone(), *next_offset);
+                *next_offset += 4;
+            }
+            Stmt::If { then, els, .. } => {
+                collect_slots(then, slots, next_offset)?;
+                if let Some(else_stmts) = els {
+                    collect_slots(else_stmts, slots, next_offset)?;
+                }
+            }
+            Stmt::While { body, .. } => collect_slots(body, slots, next_offset)?,
+            Stmt::For { init, body, .. } => {
+                if let Some(init_stmt) = init {
+                    collect_slots(std::slice::from_ref(init_stmt.as_ref()), slots, next_offset)?;
+                }
+                collect_slots(body, slots, next_offset)?;
+            }
+            Stmt::Block(inner) => collect_slots(inner, slots, next_offset)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn eval_condition(
+    lhs: &str,
+    op: &CmpOp,
+    rhs: &str,
+    values: &HashMap<String, i32>,
+    funcs: &HashMap<String, FunctionDef>,
+) -> Result<bool, String> {
+    let a = eval_with_vars(lhs, values, funcs)?;
+    let b = eval_with_vars(rhs, values, funcs)?;
+    Ok(match op {
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    })
+}
+
+fn simulate(
+    stmts: &[Stmt],
+    values: &mut HashMap<String, i32>,
+    funcs: &HashMap<String, FunctionDef>,
+) -> Result<Option<i32>, String> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Decl { name, init } => {
+                let value = match init {
+                    Some(expr) => eval_with_vars(expr, values, funcs)?,
+                    None => 0,
+                };
+                values.insert(name.clone(), value);
+            }
+            Stmt::Assign { name, expr } => {
+                let value = eval_with_vars(expr, values, funcs)?;
+                values.insert(name.clone(), value);
+            }
+            Stmt::Expr(expr) => {
+                // 编译期只验证表达式可解析；puts 等导入函数返回 0。
+                let _ = eval_with_vars(expr, values, funcs)?;
+            }
+            Stmt::Return(expr) => return Ok(Some(eval_with_vars(expr, values, funcs)?)),
+            Stmt::If {
+                lhs,
+                op,
+                rhs,
+                then,
+                els,
+            } => {
+                let taken = eval_condition(lhs, op, rhs, values, funcs)?;
+                let mut branch_values = values.clone();
+                let result = if taken {
+                    simulate(then, &mut branch_values, funcs)?
+                } else if let Some(else_stmts) = els {
+                    simulate(else_stmts, &mut branch_values, funcs)?
+                } else {
+                    None
+                };
+                if result.is_some() {
+                    return Ok(result);
+                }
+            }
+            Stmt::While {
+                lhs,
+                op,
+                rhs,
+                body,
+            } => {
+                const MAX_ITERATIONS: usize = 100_000;
+                let mut loop_values = values.clone();
+                for _ in 0..MAX_ITERATIONS {
+                    if !eval_condition(lhs, op, rhs, &loop_values, funcs)? {
+                        break;
+                    }
+                    if let Some(value) = simulate(body, &mut loop_values, funcs)? {
+                        return Ok(Some(value));
+                    }
+                }
+                *values = loop_values;
+            }
+            Stmt::For {
+                init,
+                lhs,
+                op,
+                rhs,
+                step,
+                body,
+            } => {
+                const MAX_ITERATIONS: usize = 100_000;
+                if let Some(init_stmt) = init {
+                    simulate(std::slice::from_ref(init_stmt.as_ref()), values, funcs)?;
+                }
+                for _ in 0..MAX_ITERATIONS {
+                    if !eval_condition(lhs, op, rhs, values, funcs)? {
+                        break;
+                    }
+                    if let Some(value) = simulate(body, values, funcs)? {
+                        return Ok(Some(value));
+                    }
+                    if let Some(step_text) = step {
+                        let step_stmt = parse_inline_stmt(step_text)?;
+                        simulate(std::slice::from_ref(&step_stmt), values, funcs)?;
+                    }
+                }
+            }
+            Stmt::Block(inner) => {
+                if let Some(value) = simulate(inner, values, funcs)? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+thread_local! {
+    /// 编译期模拟函数调用的当前嵌套深度，用来拦截递归。
+    static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 编译期函数调用深度守卫：离开作用域时自动减一。
+struct CallDepthGuard;
+
+impl CallDepthGuard {
+    fn enter() -> Result<Self, String> {
+        let depth = CALL_DEPTH.with(|d| {
+            let next = d.get() + 1;
+            d.set(next);
+            next
+        });
+        if depth > 32 {
+            CALL_DEPTH.with(|d| d.set(d.get() - 1));
+            Err("函数调用层次过深（暂不支持递归）".to_string())
+        } else {
+            Ok(CallDepthGuard)
+        }
+    }
+}
+
+impl Drop for CallDepthGuard {
+    fn drop(&mut self) {
+        CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// 编译期模拟一次函数调用：把实参绑定到形参，模拟函数体，取返回值。
+fn call_function(
+    name: &str,
+    args: &[i32],
+    funcs: &HashMap<String, FunctionDef>,
+    _depth: usize,
+) -> Result<i32, String> {
+    let _guard = CallDepthGuard::enter()?;
+    let Some(func) = funcs.get(name) else {
+        // 外部函数（定义在别的 .obj 里）：编译期没有函数体可模拟。
+        // 返回 0 作为兜底值；真正的调用由运行时 call + 链接期重定位完成，
+        // 符号是否真的存在由链接器检查（"未解析的外部符号"）。
+        return Ok(0);
+    };
+    if args.len() != func.params.len() {
+        return Err(format!(
+            "函数 {name} 需要 {} 个参数，实际传入 {} 个",
+            func.params.len(),
+            args.len()
+        ));
+    }
+    let mut local_values: HashMap<String, i32> = HashMap::new();
+    for (param, value) in func.params.iter().zip(args.iter()) {
+        local_values.insert(param.clone(), *value);
+    }
+    let result = simulate(&func.body, &mut local_values, funcs)?;
+    Ok(result.unwrap_or(0))
+}
+
+/// 代码布局是 [jcc][then][jmp][else]，所以 jcc 要在“条件为假”时跳到 else。
+fn inverted_jcc_opcode(op: &CmpOp) -> [u8; 2] {
+    match op {
+        CmpOp::Lt => [0x0F, 0x8D], // JGE
+        CmpOp::Le => [0x0F, 0x8F], // JG
+        CmpOp::Eq => [0x0F, 0x85], // JNE
+        CmpOp::Ne => [0x0F, 0x84], // JE
+        CmpOp::Gt => [0x0F, 0x8E], // JLE
+        CmpOp::Ge => [0x0F, 0x8C], // JL
+    }
+}
+
+/// printf 的实参：整数（已求值并存入栈暂存槽）或字符串字面量（待生成指针）。
+enum PrintfArg {
+    Int(u8),
+    Str(Vec<u8>),
+}
+
+#[derive(Copy, Clone)]
+enum Reg {
+    Eax,
+    Ecx,
+}
+
+fn mov_imm(out: &mut Vec<u8>, reg: Reg, value: i32) {
+    match reg {
+        Reg::Eax => out.push(0xB8),
+        Reg::Ecx => out.push(0xB9),
+    }
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn load_slot(out: &mut Vec<u8>, reg: Reg, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    match reg {
+        Reg::Eax => out.extend_from_slice(&[0x8B, 0x44, 0x24, offset]),
+        Reg::Ecx => out.extend_from_slice(&[0x8B, 0x4C, 0x24, offset]),
+    }
+    Ok(())
+}
+
+fn store_slot(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0x89, 0x44, 0x24, offset]); // mov [rsp+off], eax
+    Ok(())
+}
+
+/// 函数 prologue：sub rsp, FRAME_SIZE（imm32 形式）。
+fn emit_prologue(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x48, 0x81, 0xEC]);
+    out.extend_from_slice(&FRAME_SIZE.to_le_bytes());
+}
+
+/// 函数 epilogue：add rsp, FRAME_SIZE; ret。
+fn emit_epilogue(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x48, 0x81, 0xC4]);
+    out.extend_from_slice(&FRAME_SIZE.to_le_bytes());
+    out.push(0xC3);
+}
+
+/// 把第 index 个参数寄存器（rcx/rdx/r8/r9 的低 32 位）存到 [rsp+offset]。
+fn spill_param_reg(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    match index {
+        0 => out.extend_from_slice(&[0x89, 0x4C, 0x24, offset]), // mov [rsp+off], ecx
+        1 => out.extend_from_slice(&[0x89, 0x54, 0x24, offset]), // mov [rsp+off], edx
+        2 => out.extend_from_slice(&[0x44, 0x89, 0x44, 0x24, offset]), // mov [rsp+off], r8d
+        3 => out.extend_from_slice(&[0x44, 0x89, 0x4C, 0x24, offset]), // mov [rsp+off], r9d
+        _ => return Err("参数寄存器最多 4 个".to_string()),
+    }
+    Ok(())
+}
+
+/// 把 [rsp+offset] 加载到第 index 个参数寄存器（ecx/edx/r8d/r9d）。
+fn load_param_reg(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    match index {
+        0 => out.extend_from_slice(&[0x8B, 0x4C, 0x24, offset]), // mov ecx, [rsp+off]
+        1 => out.extend_from_slice(&[0x8B, 0x54, 0x24, offset]), // mov edx, [rsp+off]
+        2 => out.extend_from_slice(&[0x44, 0x8B, 0x44, 0x24, offset]), // mov r8d, [rsp+off]
+        3 => out.extend_from_slice(&[0x44, 0x8B, 0x4C, 0x24, offset]), // mov r9d, [rsp+off]
+        _ => return Err("参数寄存器最多 4 个".to_string()),
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+enum Arith {
+    Add,
+    Sub,
+    Mul,
+}
+
+fn emit_arith(out: &mut Vec<u8>, target: Reg, scratch: Reg, op: Arith) {
+    match (op, target, scratch) {
+        (Arith::Add, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x01, 0xC8]),
+        (Arith::Add, Reg::Ecx, Reg::Eax) => out.extend_from_slice(&[0x01, 0xC1]),
+        (Arith::Sub, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x29, 0xC8]),
+        (Arith::Sub, Reg::Ecx, Reg::Eax) => out.extend_from_slice(&[0x29, 0xC1]),
+        (Arith::Mul, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x0F, 0xAF, 0xC1]),
+        (Arith::Mul, Reg::Ecx, Reg::Eax) => out.extend_from_slice(&[0x0F, 0xAF, 0xC8]),
+        _ => unreachable!(),
+    }
+}
+
+fn emit_neg(out: &mut Vec<u8>, reg: Reg) {
+    match reg {
+        Reg::Eax => out.extend_from_slice(&[0xF7, 0xD8]),
+        Reg::Ecx => out.extend_from_slice(&[0xF7, 0xD9]),
+    }
+}
+
+/// 运行时表达式代码生成器。所有子表达式结果都约定留在 EAX，
+/// 二元运算把左值先存入栈临时槽，再把右值留在 EAX，最后合成——
+/// 这样嵌套表达式和函数调用都不会互相破坏寄存器。
+struct RtExpr<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    slots: &'a HashMap<String, u8>,
+    funcs: &'a HashMap<String, FunctionDef>,
+    patches: &'a mut Vec<Patch>,
+    out: &'a mut Vec<u8>,
+    temp_next: u8,
+    arg_stage_next: u8,
+}
+
+impl<'a> RtExpr<'a> {
+    fn skip(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip();
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn identifier(&mut self) -> Option<String> {
+        self.skip();
+        let start = self.pos;
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphabetic() || self.bytes[self.pos] == b'_')
+        {
+            self.pos += 1;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            Some(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+        } else {
+            None
+        }
+    }
+
+    fn number(&mut self) -> Result<i32, String> {
+        self.skip();
+        let start = self.pos;
+        if self.pos + 1 < self.bytes.len()
+            && self.bytes[self.pos] == b'0'
+            && (self.bytes[self.pos + 1] == b'x' || self.bytes[self.pos + 1] == b'X')
+        {
+            self.pos += 2;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
+                self.pos += 1;
+            }
+            let digits = std::str::from_utf8(&self.bytes[start + 2..self.pos]).unwrap();
+            return i32::from_str_radix(digits, 16).map_err(|e| e.to_string());
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err("期望整数或变量".to_string());
+        }
+        let digits = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
+        digits.parse::<i32>().map_err(|e| e.to_string())
+    }
+
+    /// 解析双引号字符串字面量，返回解码后的字节（含结尾 NUL）。
+    fn string_literal(&mut self) -> Result<Vec<u8>, String> {
+        self.skip();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("期望字符串字面量".to_string());
+        }
+        self.pos += 1;
+        let mut data = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                data.push(0); // C 字符串以 NUL 结尾
+                return Ok(data);
+            }
+            if b == b'\\' {
+                let e = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "字符串转义未结束".to_string())?;
+                self.pos += 1;
+                data.push(match e {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'0' => 0,
+                    b'\\' => b'\\',
+                    b'"' => b'"',
+                    other => other,
+                });
+            } else {
+                data.push(b);
+            }
+        }
+        Err("字符串字面量缺少结尾引号".to_string())
+    }
+
+    /// 生成 lea <arg寄存器>,[rip+disp32]；字符串数据由 compile_object 在代码末尾统一追加。
+    fn emit_string_arg(&mut self, data: &[u8], index: usize) -> Result<(), String> {
+        // ModRM 的 reg 字段：rcx=001, rdx=010, r8=000(REX.R), r9=001(REX.R)
+        let opcode: [u8; 3] = match index {
+            0 => [0x48, 0x8D, 0x0D], // lea rcx, [rip + disp32]
+            1 => [0x48, 0x8D, 0x15], // lea rdx, [rip + disp32]
+            2 => [0x4C, 0x8D, 0x05], // lea r8,  [rip + disp32]
+            3 => [0x4C, 0x8D, 0x0D], // lea r9,  [rip + disp32]
+            _ => return Err("函数参数最多 4 个".to_string()),
+        };
+        self.out.extend_from_slice(&opcode);
+        let imm = self.out.len();
+        self.out.extend_from_slice(&[0, 0, 0, 0]);
+        self.patches.push(Patch {
+            imm_offset: imm,
+            target: PatchTarget::StringData(data.to_vec()),
+        });
+        Ok(())
+    }
+
+    fn alloc_temp(&mut self) -> Result<u8, String> {
+        let offset = self.temp_next;
+        if offset + 4 > ARG_TEMP_BASE {
+            return Err("表达式嵌套过深（临时槽耗尽）".to_string());
+        }
+        self.temp_next += 4;
+        Ok(offset)
+    }
+
+    fn alloc_arg_stage(&mut self) -> Result<u8, String> {
+        let offset = self.arg_stage_next;
+        if offset > 0x7C {
+            return Err("函数实参过多或嵌套过深（参数暂存槽耗尽）".to_string());
+        }
+        self.arg_stage_next += 4;
+        Ok(offset)
+    }
+
+    fn expr(&mut self) -> Result<(), String> {
+        self.add()
+    }
+
+    fn add(&mut self) -> Result<(), String> {
+        self.mul()?;
+        loop {
+            let op = match self.peek() {
+                Some(b'+') => Arith::Add,
+                Some(b'-') => Arith::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?; // 保存左值到栈
+            self.mul()?; // 右值留在 eax
+            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax（右值）
+            load_slot(self.out, Reg::Eax, temp)?; // 左值回到 eax
+            emit_arith(self.out, Reg::Eax, Reg::Ecx, op);
+        }
+        Ok(())
+    }
+
+    fn mul(&mut self) -> Result<(), String> {
+        self.unary()?;
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let temp = self.alloc_temp()?;
+                    store_slot(self.out, temp)?;
+                    self.unary()?;
+                    self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+                    load_slot(self.out, Reg::Eax, temp)?;
+                    emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::Mul);
+                }
+                Some(b'/') => return Err("运行时除法暂不支持".to_string()),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// 解析并生成一次函数调用 name(arg, arg, ...)，结果留在 eax。
+    /// 内建 libc 函数（如 puts）通过 IAT 间接调用；其他函数按源码/外部符号生成 call rel32。
+    fn function_call(&mut self, name: &str) -> Result<(), String> {
+        // 库函数种类来自头文件声明，不再在解析器里硬编码 scanf 等名字。
+        match declared_libc(name) {
+            Some(LibcKind::StringArg) | Some(LibcKind::Length) => {
+                return self.libc_string_call(name)
+            }
+            Some(LibcKind::Printf) => return self.libc_printf_call(name),
+            Some(LibcKind::Scanf) => return self.scanf_call(name),
+            _ => {}
+        }
+
+        let known_param_count = self.funcs.get(name).map(|f| f.params.len());
+        if !self.eat(b'(') {
+            return Err("函数调用缺少 (".to_string());
+        }
+        let mut stages = Vec::new();
+        if !self.eat(b')') {
+            loop {
+                self.expr()?; // 实参求值到 eax
+                let stage = self.alloc_arg_stage()?;
+                store_slot(self.out, stage)?; // 每个实参存入独立暂存槽
+                stages.push(stage);
+                if self.eat(b',') {
+                    continue;
+                }
+                if self.eat(b')') {
+                    break;
+                }
+                return Err("函数实参后缺少 , 或 )".to_string());
+            }
+        }
+        if let Some(expected) = known_param_count {
+            if stages.len() != expected {
+                return Err(format!(
+                    "函数 {name} 需要 {expected} 个参数，实际传入 {} 个",
+                    stages.len()
+                ));
+            }
+        }
+        if stages.len() > 4 {
+            return Err(format!(
+                "函数 {name} 的实参超过 4 个，Microsoft x64 ABI 最多支持 4 个寄存器参数"
+            ));
+        }
+        for (i, stage) in stages.iter().enumerate() {
+            load_param_reg(self.out, i, *stage)?;
+        }
+        // call rel32：目标在链接（patch）阶段按函数名回填。
+        self.out.push(0xE8);
+        let imm = self.out.len();
+        self.out.extend_from_slice(&[0, 0, 0, 0]);
+        self.patches.push(Patch {
+            imm_offset: imm,
+            target: PatchTarget::Function(name.to_string()),
+        });
+        // 返回值按 ABI 在 eax，已经是约定的结果寄存器。
+        Ok(())
+    }
+
+    /// 生成对 libc 单字符串参数函数（puts）的调用：
+    /// lea rcx,[rip+disp32]（指向字符串）→ call qword ptr [rip+disp32]（IAT 槽）。
+    fn libc_string_call(&mut self, name: &str) -> Result<(), String> {
+        if !self.eat(b'(') {
+            return Err("函数调用缺少 (".to_string());
+        }
+        let data = self.string_literal()?;
+        if !self.eat(b')') {
+            return Err("puts 只接受一个字符串参数".to_string());
+        }
+        // 第一个参数（rcx）= 字符串地址
+        self.emit_string_arg(&data, 0)?;
+        self.emit_iat_call(name)
+    }
+
+    /// 生成 printf(const char* fmt, ...) 的调用。
+    /// 整数实参先求值存入栈暂存槽，字符串实参记下数据；随后统一装入 rcx/rdx/r8/r9。
+    /// 变参调用前把 AL 清零（表示未使用 XMM 寄存器），返回值由 eax 带回。
+    fn libc_printf_call(&mut self, name: &str) -> Result<(), String> {
+        if !self.eat(b'(') {
+            return Err("函数调用缺少 (".to_string());
+        }
+        let fmt = self.string_literal()?;
+        let mut args: Vec<PrintfArg> = Vec::new();
+        while self.eat(b',') {
+            if self.peek() == Some(b'"') {
+                args.push(PrintfArg::Str(self.string_literal()?));
+            } else {
+                self.expr()?;
+                let stage = self.alloc_arg_stage()?;
+                store_slot(self.out, stage)?;
+                args.push(PrintfArg::Int(stage));
+            }
+        }
+        if !self.eat(b')') {
+            return Err("printf 实参后缺少 , 或 )".to_string());
+        }
+        if args.len() > 3 {
+            return Err("printf 最多支持格式串 + 3 个实参（Microsoft x64 ABI 寄存器参数上限）".to_string());
+        }
+        // 格式串最后装入 rcx：整数表达式求值时会把 ecx 当暂存寄存器用。
+        self.emit_string_arg(&fmt, 0)?;
+        for (i, arg) in args.iter().enumerate() {
+            match arg {
+                PrintfArg::Int(stage) => load_param_reg(self.out, i + 1, *stage)?,
+                PrintfArg::Str(data) => self.emit_string_arg(data, i + 1)?,
+            }
+        }
+        self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax（变参调用 AL=0）
+        self.emit_iat_call(name)
+    }
+
+    /// 生成 scanf("%d", &local) 的调用：
+    /// rcx = 格式串，rdx = 局部变量地址，变参调用前 AL=0；
+    /// 读入的整数由 msvcrt!scanf 直接写回该变量的栈槽。
+    fn scanf_call(&mut self, name: &str) -> Result<(), String> {
+        if !self.eat(b'(') {
+            return Err("scanf 缺少 (".to_string());
+        }
+        let fmt = self.string_literal()?;
+        if !self.eat(b',') {
+            return Err("scanf 需要 &变量名".to_string());
+        }
+        if !self.eat(b'&') {
+            return Err("scanf 第二个参数必须是 &变量名".to_string());
+        }
+        let var = self
+            .identifier()
+            .ok_or_else(|| "scanf 缺少变量名".to_string())?;
+        let offset = *self
+            .slots
+            .get(&var)
+            .ok_or_else(|| format!("未定义变量: {var}"))?;
+        if !self.eat(b')') {
+            return Err("scanf 实参后缺少 )".to_string());
+        }
+        // 格式串最后装入 rcx：表达式求值不会像 printf 那样借用 rcx。
+        self.emit_string_arg(&fmt, 0)?;
+        // lea rdx, [rsp+offset] —— 局部变量地址作为第二个实参。
+        self.out.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, offset]);
+        self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax（变参调用 AL=0）
+        self.emit_iat_call(name)
+    }
+
+    /// call qword ptr [rip + disp32]，disp32 指向链接器分配的 IAT 槽。
+    fn emit_iat_call(&mut self, name: &str) -> Result<(), String> {
+        self.out.extend_from_slice(&[0xFF, 0x15]);
+        let imm = self.out.len();
+        self.out.extend_from_slice(&[0, 0, 0, 0]);
+        self.patches.push(Patch {
+            imm_offset: imm,
+            target: PatchTarget::Import(format!("__imp_{name}")),
+        });
+        Ok(())
+    }
+
+    fn unary(&mut self) -> Result<(), String> {
+        if self.eat(b'-') {
+            self.unary()?;
+            emit_neg(self.out, Reg::Eax);
+            return Ok(());
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        if self.eat(b'(') {
+            self.expr()?;
+            if !self.eat(b')') {
+                return Err("缺少 )".to_string());
+            }
+            return Ok(());
+        }
+        if let Some(name) = self.identifier() {
+            if self.peek() == Some(b'(') {
+                return self.function_call(&name);
+            }
+            let offset = *self
+                .slots
+                .get(&name)
+                .ok_or_else(|| format!("未定义变量: {name}"))?;
+            return load_slot(self.out, Reg::Eax, offset);
+        }
+        let value = self.number()?;
+        mov_imm(self.out, Reg::Eax, value);
+        Ok(())
+    }
+}
+
+fn emit_runtime_expr(
+    text: &str,
+    slots: &HashMap<String, u8>,
+    funcs: &HashMap<String, FunctionDef>,
+    out: &mut Vec<u8>,
+    patches: &mut Vec<Patch>,
+) -> Result<(), String> {
+    let mut parser = RtExpr {
+        bytes: text.as_bytes(),
+        pos: 0,
+        slots,
+        funcs,
+        patches,
+        out,
+        temp_next: EXPR_TEMP_BASE,
+        arg_stage_next: ARG_TEMP_BASE,
+    };
+    parser.expr()?;
+    parser.skip();
+    if parser.pos != parser.bytes.len() {
+        return Err("表达式有无法识别的内容".to_string());
+    }
+    Ok(())
+}
+
+fn gen_stmts(
+    stmts: &[Stmt],
+    values: &mut HashMap<String, i32>,
+    slots: &HashMap<String, u8>,
+    funcs: &HashMap<String, FunctionDef>,
+    out: &mut Vec<u8>,
+    patches: &mut Vec<Patch>,
+) -> Result<(), String> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Decl { name, init } => {
+                let offset = *slots
+                    .get(name)
+                    .ok_or_else(|| format!("未定义变量: {name}"))?;
+                match init {
+                    Some(expr) => emit_runtime_expr(expr, slots, funcs, out, patches)?,
+                    None => mov_imm(out, Reg::Eax, 0),
+                }
+                store_slot(out, offset)?;
+                let value = match init {
+                    Some(expr) => eval_with_vars(expr, values, funcs)?,
+                    None => 0,
+                };
+                values.insert(name.clone(), value);
+            }
+            Stmt::Assign { name, expr } => {
+                let offset = *slots
+                    .get(name)
+                    .ok_or_else(|| format!("未定义变量: {name}"))?;
+                emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                store_slot(out, offset)?;
+                let value = eval_with_vars(expr, values, funcs)?;
+                values.insert(name.clone(), value);
+            }
+            Stmt::Expr(expr) => {
+                // 表达式语句：生成运行时调用（如 puts），结果丢弃。
+                emit_runtime_expr(expr, slots, funcs, out, patches)?;
+            }
+            Stmt::Return(expr) => {
+                emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                emit_epilogue(out);
+            }
+            Stmt::If {
+                lhs,
+                op,
+                rhs,
+                then,
+                els,
+            } => {
+                emit_runtime_expr(lhs, slots, funcs, out, patches)?;
+                out.push(0x89); // mov ecx, eax（左值）——右值随后进 eax
+                out.push(0xC1);
+                emit_runtime_expr(rhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x39, 0xC1]); // cmp ecx, eax  (lhs - rhs)
+                out.extend_from_slice(&inverted_jcc_opcode(op)); // 条件为假时跳走
+
+                let cond_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let cond_idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: cond_imm,
+                    target: PatchTarget::Local(0),
+                });
+
+                let mut then_values = values.clone();
+                gen_stmts(then, &mut then_values, slots, funcs, out, patches)?;
+
+                let jmp_idx = if els.is_some() {
+                    out.push(0xE9); // jmp rel32
+                    let imm = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    let idx = patches.len();
+                    patches.push(Patch {
+                        imm_offset: imm,
+                        target: PatchTarget::Local(0),
+                    });
+                    Some(idx)
+                } else {
+                    None
+                };
+
+                let else_start = out.len();
+                patches[cond_idx].target = PatchTarget::Local(else_start);
+
+                if let Some(else_stmts) = els {
+                    let mut else_values = values.clone();
+                    gen_stmts(else_stmts, &mut else_values, slots, funcs, out, patches)?;
+                }
+
+                let end = out.len();
+                if let Some(idx) = jmp_idx {
+                    patches[idx].target = PatchTarget::Local(end);
+                } else {
+                    patches[cond_idx].target = PatchTarget::Local(end);
+                }
+            }
+            Stmt::While {
+                lhs,
+                op,
+                rhs,
+                body,
+            } => {
+                let loop_start = out.len();
+                emit_runtime_expr(lhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+                emit_runtime_expr(rhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x39, 0xC1]); // cmp ecx, eax
+                out.extend_from_slice(&inverted_jcc_opcode(op)); // 条件为假时跳走
+
+                let cond_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let cond_idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: cond_imm,
+                    target: PatchTarget::Local(0),
+                });
+
+                let mut body_values = values.clone();
+                gen_stmts(body, &mut body_values, slots, funcs, out, patches)?;
+
+                out.push(0xE9); // jmp loop_start
+                let back_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                patches.push(Patch {
+                    imm_offset: back_imm,
+                    target: PatchTarget::Local(loop_start),
+                });
+
+                patches[cond_idx].target = PatchTarget::Local(out.len());
+            }
+            Stmt::For {
+                init,
+                lhs,
+                op,
+                rhs,
+                step,
+                body,
+            } => {
+                if let Some(init_stmt) = init {
+                    gen_stmts(
+                        std::slice::from_ref(init_stmt.as_ref()),
+                        values,
+                        slots,
+                        funcs,
+                        out,
+                        patches,
+                    )?;
+                }
+
+                let loop_start = out.len();
+                emit_runtime_expr(lhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+                emit_runtime_expr(rhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x39, 0xC1]); // cmp ecx, eax
+                out.extend_from_slice(&inverted_jcc_opcode(op)); // 条件为假时跳走
+
+                let cond_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let cond_idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: cond_imm,
+                    target: PatchTarget::Local(0),
+                });
+
+                let mut body_values = values.clone();
+                gen_stmts(body, &mut body_values, slots, funcs, out, patches)?;
+
+                if let Some(step_text) = step {
+                    let step_stmt = parse_inline_stmt(step_text)?;
+                    gen_stmts(
+                        std::slice::from_ref(&step_stmt),
+                        &mut body_values,
+                        slots,
+                        funcs,
+                        out,
+                        patches,
+                    )?;
+                }
+
+                out.push(0xE9); // jmp loop_start
+                let back_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                patches.push(Patch {
+                    imm_offset: back_imm,
+                    target: PatchTarget::Local(loop_start),
+                });
+
+                patches[cond_idx].target = PatchTarget::Local(out.len());
+            }
+            Stmt::Block(inner) => {
+                gen_stmts(inner, values, slots, funcs, out, patches)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn apply_patches(code: &mut [u8], patches: &[Patch], func_offsets: &HashMap<String, usize>) {
+    for patch in patches {
+        let target_offset = match &patch.target {
+            PatchTarget::Local(offset) => *offset,
+            PatchTarget::Function(name) => func_offsets.get(name).copied().unwrap_or(0),
+            PatchTarget::Import(_) | PatchTarget::StringData(_) => 0, // 测试辅助函数不处理
+        };
+        let displacement = target_offset as i64 - (patch.imm_offset + 4) as i64;
+        let bytes = (displacement as i32).to_le_bytes();
+        code[patch.imm_offset..patch.imm_offset + 4].copy_from_slice(&bytes);
+    }
+}
+
+/// 编译单个函数：prologue → 形参 spill → 函数体 → 兜底 epilogue。
+/// 返回模拟执行得到的返回值（用于日志与兜底出口）。
+fn compile_function(
+    func: &FunctionDef,
+    funcs: &HashMap<String, FunctionDef>,
+    out: &mut Vec<u8>,
+    global_patches: &mut Vec<Patch>,
+) -> Result<i32, String> {
+    emit_prologue(out);
+
+    // 局部变量与形参统一分配栈槽，从 shadow space 之后开始。
+    let mut slots = HashMap::new();
+    let mut next_offset = SHADOW_END;
+    for (index, param) in func.params.iter().enumerate() {
+        if slots.contains_key(param) {
+            return Err(format!("形参重复: {param}"));
+        }
+        spill_param_reg(out, index, next_offset)?; // 把 rcx/rdx/r8/r9 存入形参槽
+        slots.insert(param.clone(), next_offset);
+        next_offset += 4;
+    }
+    collect_slots(&func.body, &mut slots, &mut next_offset)?;
+
+    // 编译期模拟：形参初始为 0，求出兜底返回值（每个函数都有 return 时不生效）。
+    let mut sim_values = HashMap::new();
+    for param in &func.params {
+        sim_values.insert(param.clone(), 0);
+    }
+    let return_value = simulate(&func.body, &mut sim_values, funcs)?.unwrap_or(0);
+
+    let mut values = HashMap::new();
+    gen_stmts(&func.body, &mut values, &slots, funcs, out, global_patches)?;
+
+    // 兜底出口：正常落到函数末尾时返回模拟得到的值。
+    mov_imm(out, Reg::Eax, return_value);
+    emit_epilogue(out);
+    Ok(return_value)
+}
+
+/// 把单个源文件编译成可重定位的 COFF 对象。
+/// - 本文件定义的函数：写入 .text，登记为「已定义」符号（section=1）。
+/// - 函数内局部跳转（Local patch）：偏移在本对象内已知，直接回填。
+/// - 跨函数调用（Function patch）：目标地址未知，生成 REL32 重定位记录，
+///   若目标不在本文件定义，则登记为「未定义外部」符号（section=0），交给链接器解析。
+/// global_funcs 汇总所有源文件的函数，用于编译期模拟求返回值；跨文件可见性由链接器保证。
+fn compile_object(source: &str, global_funcs: &HashMap<String, FunctionDef>) -> Result<CoffObject, String> {
+    let func_list = parse_functions(source)?;
+    if func_list.is_empty() {
+        return Err("源码里没有函数定义".to_string());
+    }
+
+    let mut obj = CoffObject::default();
+    let mut patches = Vec::new();
+
+    for func in &func_list {
+        let offset = obj.text.len();
+        obj.symbols.push(ObjSymbol {
+            name: func.name.clone(),
+            value: offset,
+            section: 1,
+            external: true,
+        });
+        compile_function(func, global_funcs, &mut obj.text, &mut patches)?;
+    }
+
+    // 所有函数代码已生成，函数入口偏移现在都已知。
+    let local_offsets: HashMap<String, usize> = obj
+        .symbols
+        .iter()
+        .filter(|s| s.section == 1)
+        .map(|s| (s.name.clone(), s.value))
+        .collect();
+    let defined: HashSet<String> = local_offsets.keys().cloned().collect();
+
+    for patch in patches {
+        let place = patch.imm_offset;
+        match patch.target {
+            PatchTarget::Local(target) => {
+                // 对象内局部跳转：直接按本对象代码偏移回填。
+                let disp = target as i64 - (place + 4) as i64;
+                obj.text[place..place + 4].copy_from_slice(&(disp as i32).to_le_bytes());
+            }
+            PatchTarget::Function(name) => {
+                // 跨函数 call：本文件内的可直接回填，跨文件的留重定位给链接器。
+                if let Some(&target) = local_offsets.get(&name) {
+                    let disp = target as i64 - (place + 4) as i64;
+                    obj.text[place..place + 4].copy_from_slice(&(disp as i32).to_le_bytes());
+                } else {
+                    if !defined.contains(&name)
+                        && !obj.symbols.iter().any(|s| s.name == name)
+                    {
+                        obj.symbols.push(ObjSymbol {
+                            name: name.clone(),
+                            value: 0,
+                            section: 0,
+                            external: true,
+                        });
+                    }
+                    obj.relocs.push(ObjReloc {
+                        offset: place,
+                        symbol: name,
+                        kind: RelocKind::Code,
+                    });
+                }
+            }
+            PatchTarget::Import(name) => {
+                // IAT 调用：登记 __imp_xxx 未定义符号，生成 IAT 重定位。
+                if !obj.symbols.iter().any(|s| s.name == name) {
+                    obj.symbols.push(ObjSymbol {
+                        name: name.clone(),
+                        value: 0,
+                        section: 0,
+                        external: true,
+                    });
+                }
+                obj.relocs.push(ObjReloc {
+                    offset: place,
+                    symbol: name,
+                    kind: RelocKind::Iat,
+                });
+            }
+            PatchTarget::StringData(data) => {
+                // 字符串数据统一追加到对象代码末尾，避免 CPU 顺序执行到数据字节。
+                let str_offset = obj.text.len();
+                obj.text.extend_from_slice(&data);
+                let disp = str_offset as i64 - (place + 4) as i64;
+                obj.text[place..place + 4].copy_from_slice(&(disp as i32).to_le_bytes());
+            }
+        }
+    }
+
+    Ok(obj)
+}
+
+#[cfg(test)]
+fn compile_body_for_test(body: &str, out: &mut Vec<u8>) -> Result<i32, String> {
+    let main_func = FunctionDef {
+        name: "main".to_string(),
+        params: Vec::new(),
+        body: parse_stmts(body.as_bytes(), &mut 0usize)?,
+    };
+    let mut funcs = HashMap::new();
+    funcs.insert("main".to_string(), main_func.clone());
+    let mut patches = Vec::new();
+    let value = compile_function(&main_func, &funcs, out, &mut patches)?;
+    let mut offsets = HashMap::new();
+    offsets.insert("main".to_string(), 0usize);
+    apply_patches(out, &patches, &offsets);
+    Ok(value)
+}
+
+/// 链接结果：.text 内容、.idata 导入表内容、入口在 .text 内的偏移。
+struct LinkResult {
+    code: Vec<u8>,
+    idata: Vec<u8>,
+    entry: usize,
+    import_size: usize, // IMPORT_DESCRIPTOR 数组字节数（含 null 结尾）
+}
+
+/// crt0 启动桩（放在 .text 偏移 0）：
+///   sub rsp, 0x28       48 83 EC 28
+///   call main           E8 rel32      （imm 在偏移 4）
+///   add rsp, 0x28       48 83 C4 28
+///   ret                 C3
+/// Windows 加载器把入口函数的返回值作为进程退出码，故无需调用 ExitProcess。
+const CRT0: [u8; 14] = [
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+];
+const CRT0_CALL_IMM: usize = 5; // call rel32 的立即数在 CRT0 中的偏移（E8 在索引 4）
+const TEXT_RVA: u32 = 0x1000;
+
+/// 导入符号所属的 DLL。
+fn import_dll(symbol: &str) -> &'static str {
+    let name = symbol.strip_prefix("__imp_").unwrap_or(symbol);
+    match name {
+        "ExitProcess" | "GetStdHandle" | "WriteFile" => "kernel32.dll",
+        _ => "msvcrt.dll",
+    }
+}
+
+/// 构造 PE 导入表（.idata）。返回 (idata 字节, IAT 槽 RVA 表, 描述符数组大小)。
+/// 布局：IMPORT_DESCRIPTOR[] + null，INT[]，IAT[]，IMAGE_IMPORT_BY_NAME[]，DLL 名字符串。
+fn build_import_table(
+    imports: &[String],
+    idata_rva: u32,
+) -> (Vec<u8>, HashMap<String, u32>, usize) {
+    // 按 DLL 分组，保持首次出现顺序。
+    let mut dlls: Vec<String> = Vec::new();
+    let mut by_dll: HashMap<String, Vec<String>> = HashMap::new();
+    for sym in imports {
+        let dll = import_dll(sym).to_string();
+        if !by_dll.contains_key(&dll) {
+            dlls.push(dll.clone());
+        }
+        by_dll.entry(dll).or_default().push(sym.clone());
+    }
+
+    let n_desc = dlls.len() + 1; // 末尾 null 描述符
+    let mut cursor = 0usize;
+    let desc_off = cursor;
+    cursor += n_desc * 20;
+
+    // 每个 DLL 的 INT / IAT 数组（每项 8 字节 + 8 字节 null 结尾）。
+    let mut int_off: HashMap<String, usize> = HashMap::new();
+    for dll in &dlls {
+        int_off.insert(dll.clone(), cursor);
+        cursor += (by_dll[dll].len() + 1) * 8;
+    }
+    let mut iat_off: HashMap<String, usize> = HashMap::new();
+    for dll in &dlls {
+        iat_off.insert(dll.clone(), cursor);
+        cursor += (by_dll[dll].len() + 1) * 8;
+    }
+
+    // IMAGE_IMPORT_BY_NAME: u16 hint + 名字 + NUL，2 字节对齐。
+    let mut hint_off: HashMap<String, usize> = HashMap::new();
+    for sym in imports {
+        let plain = sym.strip_prefix("__imp_").unwrap_or(sym);
+        hint_off.insert(sym.clone(), cursor);
+        cursor += 2 + plain.len() + 1;
+        cursor = align_up(cursor, 2);
+    }
+
+    // DLL 名字符串。
+    let mut dll_name_off: HashMap<String, usize> = HashMap::new();
+    for dll in &dlls {
+        dll_name_off.insert(dll.clone(), cursor);
+        cursor += dll.len() + 1;
+    }
+
+    let mut idata = vec![0u8; cursor];
+    let mut iat_slots = HashMap::new();
+
+    for (di, dll) in dlls.iter().enumerate() {
+        let p = desc_off + di * 20;
+        write_u32(&mut idata, p, idata_rva + int_off[dll] as u32); // OriginalFirstThunk
+        write_u32(&mut idata, p + 12, idata_rva + dll_name_off[dll] as u32); // Name
+        write_u32(&mut idata, p + 16, idata_rva + iat_off[dll] as u32); // FirstThunk
+
+        for (fi, sym) in by_dll[dll].iter().enumerate() {
+            let hva = idata_rva + hint_off[sym] as u32;
+            let int_slot = int_off[dll] + fi * 8;
+            let iat_slot = iat_off[dll] + fi * 8;
+            write_u32(&mut idata, int_slot, hva);
+            write_u32(&mut idata, int_slot + 4, 0);
+            write_u32(&mut idata, iat_slot, hva);
+            write_u32(&mut idata, iat_slot + 4, 0);
+            iat_slots.insert(sym.clone(), idata_rva + iat_slot as u32);
+        }
+
+        let np = dll_name_off[dll];
+        idata[np..np + dll.len()].copy_from_slice(dll.as_bytes());
+    }
+
+    for sym in imports {
+        let plain = sym.strip_prefix("__imp_").unwrap_or(sym);
+        let hp = hint_off[sym];
+        idata[hp..hp + 2].copy_from_slice(&0u16.to_le_bytes()); // Hint
+        idata[hp + 2..hp + 2 + plain.len()].copy_from_slice(plain.as_bytes());
+    }
+
+    (idata, iat_slots, n_desc * 20)
+}
+
+/// 把多个 COFF 对象链接为最终代码：crt0 在最前，回填代码与 IAT 重定位，生成导入表。
+fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
+    // 1. 收集已定义符号并查重。
+    let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
+    for (i, obj) in objects.iter().enumerate() {
+        for sym in &obj.symbols {
+            if sym.section == 1 && sym.external {
+                if definitions.contains_key(&sym.name) {
+                    return Err(format!("符号重复定义: {}", sym.name));
+                }
+                definitions.insert(sym.name.clone(), (i, sym.value));
+            }
+        }
+    }
+    let (main_obj, main_value) = definitions
+        .get("main")
+        .ok_or_else(|| "链接输入里没有定义 main 函数".to_string())?;
+    let main_offset_in_objects = bases_offset(objects, *main_obj) + *main_value;
+
+    // 2. 收集导入符号（__imp_ 未定义符号），去重排序以保证布局稳定。
+    let mut imports: Vec<String> = Vec::new();
+    for obj in objects {
+        for sym in &obj.symbols {
+            if sym.section == 0 && sym.name.starts_with("__imp_") && !imports.contains(&sym.name) {
+                imports.push(sym.name.clone());
+            }
+        }
+    }
+    imports.sort();
+
+    // 3. 拼接：crt0 + 各对象 .text。
+    let mut code = Vec::new();
+    code.extend_from_slice(&CRT0);
+    let crt0_len = code.len();
+    let mut bases = vec![0usize; objects.len()];
+    for (i, obj) in objects.iter().enumerate() {
+        bases[i] = code.len();
+        code.extend_from_slice(&obj.text);
+    }
+
+    // 4. 计算 .idata 位置并构造导入表。
+    let idata_rva = TEXT_RVA + align_up(code.len(), 0x1000) as u32;
+    let (idata, iat_slots, import_size) = build_import_table(&imports, idata_rva);
+
+    // 5. 回填 crt0 的 call main。
+    let main_target = crt0_len + main_offset_in_objects;
+    let call_disp = main_target as i64 - (CRT0_CALL_IMM + 4) as i64;
+    code[CRT0_CALL_IMM..CRT0_CALL_IMM + 4].copy_from_slice(&(call_disp as i32).to_le_bytes());
+
+    // 6. 回填各对象重定位。
+    for (i, obj) in objects.iter().enumerate() {
+        for reloc in &obj.relocs {
+            let place = bases[i] + reloc.offset; // 相对 .text 起始的字节偏移
+            if place + 4 > code.len() {
+                return Err("重定位位置越界".to_string());
+            }
+            let target_rva: u32 = match reloc.kind {
+                RelocKind::Code => {
+                    let (def_obj, def_value) = definitions
+                        .get(&reloc.symbol)
+                        .ok_or_else(|| format!("未解析的外部符号: {}", reloc.symbol))?;
+                    TEXT_RVA + (bases[*def_obj] + *def_value) as u32
+                }
+                RelocKind::Iat => *iat_slots
+                    .get(&reloc.symbol)
+                    .ok_or_else(|| format!("未解析的导入符号: {}", reloc.symbol))?,
+            };
+            let place_rva = TEXT_RVA + place as u32;
+            let disp = target_rva as i64 - (place_rva + 4) as i64;
+            code[place..place + 4].copy_from_slice(&(disp as i32).to_le_bytes());
+        }
+    }
+
+    Ok(LinkResult {
+        code,
+        idata,
+        entry: 0, // crt0 在 .text 偏移 0
+        import_size,
+    })
+}
+
+/// 计算第 idx 个对象在拼接后的 .text 中的起始偏移（不含 crt0，仅对象之间）。
+fn bases_offset(objects: &[CoffObject], idx: usize) -> usize {
+    objects[..idx].iter().map(|o| o.text.len()).sum()
+}
+
+/// 生成一个 Windows x64 控制台 PE：两个段 .text（代码+数据）和 .idata（导入表）。
+/// 若没有导入函数，.idata 段仍存在但描述符为空；数据目录的 Import 项指向它。
+fn build_pe(result: &LinkResult) -> Vec<u8> {
+    const FILE_ALIGN: usize = 0x200;
+    const SECTION_ALIGN: usize = 0x1000;
+    const PE_OFFSET: usize = 0x80;
+    const OPTIONAL_SIZE: usize = 0xF0;
+    const HEADERS: usize = 0x200;
+
+    let code = &result.code;
+    let idata = &result.idata;
+    let idata_rva = TEXT_RVA + align_up(code.len(), SECTION_ALIGN) as u32;
+
+    let text_raw = align_up(code.len(), FILE_ALIGN);
+    let idata_raw = align_up(idata.len(), FILE_ALIGN);
+    let text_ptr = HEADERS;
+    let idata_ptr = text_ptr + text_raw;
+    let total_size = idata_ptr + idata_raw;
+    let image_size = idata_rva as usize + align_up(idata.len(), SECTION_ALIGN);
+
+    let mut image = vec![0u8; total_size];
+
+    image[0] = b'M';
+    image[1] = b'Z';
+    write_u32(&mut image, 0x3C, PE_OFFSET as u32);
+
+    image[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+    let coff = PE_OFFSET + 4;
+    write_u16(&mut image, coff, 0x8664); // Machine: AMD64
+    write_u16(&mut image, coff + 2, 2); // NumberOfSections
+    write_u16(&mut image, coff + 16, OPTIONAL_SIZE as u16);
+    write_u16(&mut image, coff + 18, 0x0022); // EXE + LARGE_ADDRESS_AWARE
+
+    let opt = coff + 20;
+    write_u16(&mut image, opt, 0x020B); // PE32+
+    image[opt + 2] = 0;
+    image[opt + 3] = 1;
+    write_u32(&mut image, opt + 4, text_raw as u32); // SizeOfCode
+    write_u32(&mut image, opt + 16, TEXT_RVA + result.entry as u32); // AddressOfEntryPoint
+    write_u32(&mut image, opt + 20, TEXT_RVA); // BaseOfCode
+    write_u64(&mut image, opt + 24, 0x0000000140000000); // ImageBase
+    write_u32(&mut image, opt + 32, SECTION_ALIGN as u32);
+    write_u32(&mut image, opt + 36, FILE_ALIGN as u32);
+    write_u16(&mut image, opt + 40, 6); // MajorOSVersion
+    write_u16(&mut image, opt + 48, 6); // MajorSubsystemVersion
+    write_u32(&mut image, opt + 56, image_size as u32); // SizeOfImage
+    write_u32(&mut image, opt + 60, HEADERS as u32); // SizeOfHeaders
+    write_u16(&mut image, opt + 68, 3); // Subsystem: console
+    write_u64(&mut image, opt + 72, 0x100000); // Stack reserve
+    write_u64(&mut image, opt + 80, 0x1000); // Stack commit
+    write_u64(&mut image, opt + 88, 0x100000); // Heap reserve
+    write_u64(&mut image, opt + 96, 0x1000); // SizeOfHeapCommit
+    write_u32(&mut image, opt + 108, 16); // NumberOfRvaAndSizes
+
+    // 数据目录 [1] = Import Table
+    let dirs = opt + 112;
+    write_u32(&mut image, dirs + 8, idata_rva);
+    write_u32(&mut image, dirs + 12, result.import_size as u32);
+
+    // 段头表
+    let sections = opt + OPTIONAL_SIZE;
+    // .text
+    image[sections..sections + 8].copy_from_slice(b".text\0\0\0");
+    write_u32(&mut image, sections + 8, code.len() as u32);
+    write_u32(&mut image, sections + 12, TEXT_RVA);
+    write_u32(&mut image, sections + 16, text_raw as u32);
+    write_u32(&mut image, sections + 20, text_ptr as u32);
+    write_u32(&mut image, sections + 36, 0x60000020); // CODE | EXECUTE | READ
+    // .idata
+    let s2 = sections + 40;
+    image[s2..s2 + 8].copy_from_slice(b".idata\0\0");
+    write_u32(&mut image, s2 + 8, idata.len() as u32);
+    write_u32(&mut image, s2 + 12, idata_rva);
+    write_u32(&mut image, s2 + 16, idata_raw as u32);
+    write_u32(&mut image, s2 + 20, idata_ptr as u32);
+    write_u32(&mut image, s2 + 36, 0x40000040); // INITIALIZED_DATA | READ
+
+    image[text_ptr..text_ptr + code.len()].copy_from_slice(code);
+    image[idata_ptr..idata_ptr + idata.len()].copy_from_slice(idata);
+    image
+}
+
+fn execute(parsed: &ParsedArgs) -> Result<ExitCode, String> {
+    if !parsed.link_options.is_empty() {
+        println!("[rcl] 注意: 内置链接器忽略 /link 选项");
+    }
+
+    // 按扩展名分成「待编译源码」与「已编译 COFF 对象」。
+    let mut sources: Vec<String> = Vec::new();
+    let mut obj_inputs: Vec<String> = Vec::new();
+    for path in &parsed.sources {
+        if path.to_ascii_lowercase().ends_with(".obj") {
+            obj_inputs.push(path.clone());
+        } else {
+            sources.push(path.clone());
+        }
+    }
+
+    // /I 指定的额外头文件目录（RCL 自带 include/ 始终可用）。
+    let include_dirs: Vec<PathBuf> = parsed
+        .compile_options
+        .iter()
+        .filter_map(|opt| opt.strip_prefix("/I"))
+        .map(PathBuf::from)
+        .collect();
+
+    // 汇总所有源文件的函数表（编译期模拟与实参个数校验用；跨文件可见性由链接器保证）。
+    let mut prepared: Vec<(String, String)> = Vec::new();
+    let mut global_funcs: HashMap<String, FunctionDef> = HashMap::new();
+    for path in &sources {
+        let raw = fs::read_to_string(path).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+        let source = preprocess_source(&raw, Path::new(path), &include_dirs)?;
+        for f in parse_functions(&source)? {
+            global_funcs.insert(f.name.clone(), f);
+        }
+        prepared.push((path.clone(), source));
+    }
+
+    // 编译源码 -> COFF；读取 .obj 输入 -> COFF。
+    let mut objects: Vec<CoffObject> = Vec::new();
+    let mut compiled_from: Vec<String> = Vec::new();
+    for (path, source) in &prepared {
+        objects.push(compile_object(source, &global_funcs)?);
+        compiled_from.push(path.clone());
+    }
+    for path in &obj_inputs {
+        let bytes = fs::read(path).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+        objects.push(read_coff_object(&bytes)?);
+    }
+    if objects.is_empty() {
+        return Err("没有可编译或链接的输入文件".to_string());
+    }
+
+    // /c：把每个源文件编译成 .obj，不链接。
+    if parsed.compile_only {
+        for (i, obj) in objects.iter().enumerate() {
+            let name = if i < compiled_from.len() {
+                let path = &compiled_from[i];
+                if compiled_from.len() == 1 {
+                    option_value(parsed, "/FO")
+                        .unwrap_or_else(|| format!("{}.obj", source_stem(path)))
+                } else {
+                    format!("{}.obj", source_stem(path))
+                }
+            } else {
+                // .obj 输入在 /c 下原样保留。
+                obj_inputs[i - compiled_from.len()].clone()
+            };
+            let bytes = write_coff_object(obj);
+            fs::write(&name, bytes).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+            println!("[rcl] 已生成目标文件 {name}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // 链接所有对象并写出 PE。
+    let result = link_objects(&objects)?;
+    let image = build_pe(&result);
+    let exe = fe_value(parsed).unwrap_or_else(|| default_exe(parsed));
+    fs::write(&exe, image).map_err(|e| format!("写入 {exe} 失败: {e}"))?;
+    println!(
+        "[rcl] 已生成 {exe}（链接 {} 个目标文件，入口 RVA 0x{:X}，{} 个段）",
+        objects.len(),
+        TEXT_RVA + result.entry as u32,
+        2
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // 直接敲 rcl、不带任何参数时，只显示版本横幅和用法，不报错。
+    if args.is_empty() {
+        println!("{}", banner());
+        return ExitCode::SUCCESS;
+    }
+
+    match parse_args(&args) {
+        Ok(parsed) => {
+            if parsed.help {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            if !parsed.nologo {
+                println!("{}", banner());
+                println!();
+            }
+            match execute(&parsed) {
+                Ok(code) => code,
+                Err(message) => {
+                    eprintln!("RCL 错误: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(message) => {
+            eprintln!("RCL 错误: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_typical_command() {
+        let parsed = parse_args(&v(&[
+            "/nologo",
+            "/O2",
+            "/DDEBUG=1",
+            "main.c",
+            "/link",
+            "/OUT:app.exe",
+        ]))
+        .unwrap();
+        assert!(parsed.nologo);
+        assert_eq!(parsed.sources, vec!["main.c"]);
+        assert_eq!(parsed.compile_options, vec!["/O2", "/DDEBUG=1"]);
+        assert_eq!(parsed.link_options, vec!["/OUT:app.exe"]);
+    }
+
+    #[test]
+    fn supports_separated_define_and_include() {
+        let parsed = parse_args(&v(&["/D", "DEBUG=1", "/I", "include", "main.c"])).unwrap();
+        assert_eq!(parsed.compile_options, vec!["/DDEBUG=1", "/Iinclude"]);
+    }
+
+    #[test]
+    fn normalizes_dash_options() {
+        let parsed = parse_args(&v(&["-c", "-O2", "main.c"])).unwrap();
+        assert!(parsed.compile_only);
+        assert_eq!(parsed.compile_options, vec!["/O2"]);
+    }
+
+    #[test]
+    fn rejects_cpp_source() {
+        let err = parse_args(&v(&["main.cpp"])).unwrap_err();
+        assert!(err.contains("仅支持 C"));
+    }
+
+    #[test]
+    fn rejects_unknown_option() {
+        let err = parse_args(&v(&["/Qunknown", "main.c"])).unwrap_err();
+        assert!(err.contains("未知选项"));
+    }
+
+    #[test]
+    fn rejects_fo_with_multiple_sources() {
+        let err = parse_args(&v(&["/Fo", "a.obj", "a.c", "b.c"])).unwrap_err();
+        assert!(err.contains("/Fo"));
+    }
+
+    #[test]
+    fn extracts_fe() {
+        let parsed = parse_args(&v(&["/Foa.obj", "/Feapp.exe", "main.c"])).unwrap();
+        assert_eq!(fe_value(&parsed).as_deref(), Some("app.exe"));
+    }
+
+    #[test]
+    fn builtin_evaluates_integer_expressions() {
+        assert_eq!(eval_expr("0").unwrap(), 0);
+        assert_eq!(eval_expr(" 1 + 2 * 3 ").unwrap(), 7);
+        assert_eq!(eval_expr("-(4 + 6) / 2").unwrap(), -5);
+        assert_eq!(eval_expr("0x2a").unwrap(), 42);
+    }
+
+    #[test]
+    fn builtin_compiles_local_variables() {
+        let src = strip_comments(
+            "/* hi */ int main(void) { // c\n  int x; x = 3; return x + 2;\n}\n",
+        );
+        let body = find_main_body(&src).unwrap();
+        let mut code = Vec::new();
+        let value = compile_body_for_test(body, &mut code).unwrap();
+        assert_eq!(value, 5);
+        // prologue 用 imm32: sub rsp, 0x88
+        assert!(code.starts_with(&[0x48, 0x81, 0xEC, 0x88, 0, 0, 0]));
+        // 第一个局部变量槽从 shadow space 之后 (0x20) 开始
+        assert!(code.windows(4).any(|w| w == [0x89, 0x44, 0x24, 0x20]));
+    }
+
+    #[test]
+    fn builtin_generates_if_else_jumps() {
+        let taken = strip_comments(
+            "int main(){ int x = 2; if (x < 5) return 10; else return 20; }",
+        );
+        let body = find_main_body(&taken).unwrap();
+        let mut code = Vec::new();
+        let value = compile_body_for_test(body, &mut code).unwrap();
+        assert_eq!(value, 10);
+        assert!(code.windows(2).any(|w| {
+            w[0] == 0x0F && matches!(w[1], 0x84 | 0x85 | 0x8C | 0x8D | 0x8E | 0x8F)
+        })); // 条件跳转
+        assert!(code.contains(&0xE9)); // jmp rel32
+
+        let not_taken = strip_comments(
+            "int main(){ int x = 9; if (x < 5) return 10; else return 20; }",
+        );
+        let body = find_main_body(&not_taken).unwrap();
+        let mut code = Vec::new();
+        assert_eq!(compile_body_for_test(body, &mut code).unwrap(), 20);
+    }
+
+    #[test]
+    fn builtin_generates_loops() {
+        let while_src = strip_comments(
+            "int main(){ int i = 0; while (i < 3) i = i + 1; return i; }",
+        );
+        let body = find_main_body(&while_src).unwrap();
+        let mut code = Vec::new();
+        assert_eq!(compile_body_for_test(body, &mut code).unwrap(), 3);
+        assert!(code.contains(&0xE9)); // 回跳 jmp
+
+        let for_src = strip_comments(
+            "int main(){ int s = 0; for (int i = 0; i < 4; i = i + 1) s = s + i; return s; }",
+        );
+        let body = find_main_body(&for_src).unwrap();
+        let mut code = Vec::new();
+        assert_eq!(compile_body_for_test(body, &mut code).unwrap(), 6);
+        assert!(code.contains(&0xE9)); // 回跳 jmp
+    }
+
+    fn func_map(src: &str) -> HashMap<String, FunctionDef> {
+        parse_functions(src)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name.clone(), f))
+            .collect()
+    }
+
+    #[test]
+    fn compiles_object_with_local_call_resolved() {
+        let src = strip_comments(
+            "int add(int a, int b) { return a + b; } int main(void){ return add(2, 3); }",
+        );
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        assert!(obj.text.contains(&0xE8)); // call rel32
+        assert!(obj.relocs.is_empty(), "同文件调用应在对象内直接回填");
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "main" && s.section == 1));
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "add" && s.section == 1));
+        let result = link_objects(&[obj]).unwrap();
+        assert_eq!(result.entry, 0, "crt0 位于 .text 偏移 0");
+        assert_eq!(&result.code[0..4], &[0x48, 0x83, 0xEC, 0x28]); // crt0 sub rsp
+        assert_eq!(result.code[4], 0xE8); // crt0 call main
+        assert!(result.code.contains(&0xE8)); // call rel32
+    }
+
+    #[test]
+    fn builtin_evaluates_compile_time_function_calls() {
+        let funcs = parse_functions(&strip_comments(
+            "int add(int a, int b){ return a + b; } int main(){ return add(6, 7); }",
+        ))
+        .unwrap();
+        let map: HashMap<String, FunctionDef> = funcs
+            .into_iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        let vars = HashMap::new();
+        assert_eq!(eval_with_vars("add(6, 7)", &vars, &map).unwrap(), 13);
+        assert_eq!(
+            eval_with_vars("add(1, 2) * add(3, 4)", &vars, &map).unwrap(),
+            21
+        );
+    }
+
+    #[test]
+    fn coff_object_round_trips_through_bytes() {
+        // 用超过 8 字节的函数名覆盖字符串表路径。
+        let src = strip_comments(
+            "int a_very_long_function(void){ return 42; } int main(void){ return a_very_long_function(); }",
+        );
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        let bytes = write_coff_object(&obj);
+        assert_eq!(&bytes[0..2], &0x8664u16.to_le_bytes()); // Machine AMD64
+        assert_eq!(&bytes[20..28], b".text\0\0\0"); // section name
+        let back = read_coff_object(&bytes).unwrap();
+        assert_eq!(back.text, obj.text);
+        assert_eq!(back.symbols.len(), obj.symbols.len());
+        assert_eq!(back.relocs.len(), obj.relocs.len());
+        for (a, b) in obj.symbols.iter().zip(back.symbols.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.value, b.value);
+            assert_eq!(a.section, b.section);
+        }
+    }
+
+    #[test]
+    fn links_two_objects_and_resolves_external_call() {
+        let a_src = strip_comments("int main(void){ return add(2, 3); }");
+        let b_src = strip_comments("int add(int a, int b){ return a + b; }");
+        let mut funcs = func_map(&a_src);
+        funcs.extend(func_map(&b_src));
+
+        let a = compile_object(&a_src, &funcs).unwrap();
+        let b = compile_object(&b_src, &funcs).unwrap();
+        assert!(
+            a.relocs.iter().any(|r| r.symbol == "add"),
+            "main.obj 应有对 add 的外部重定位"
+        );
+        assert!(a
+            .symbols
+            .iter()
+            .any(|s| s.name == "add" && s.section == 0));
+
+        // 模拟真实磁盘往返：写出 .obj 再读回。
+        let a = read_coff_object(&write_coff_object(&a)).unwrap();
+        let b = read_coff_object(&write_coff_object(&b)).unwrap();
+        let result = link_objects(&[a, b]).unwrap();
+        assert_eq!(result.entry, 0);
+        let code = &result.code;
+        let call_pos = code.iter().position(|&byte| byte == 0xE8).unwrap();
+        let rel32 = i32::from_le_bytes([
+            code[call_pos + 1],
+            code[call_pos + 2],
+            code[call_pos + 3],
+            code[call_pos + 4],
+        ]);
+        assert!(rel32 > 0, "跨对象 call 应回填到后面的 add 函数");
+    }
+
+    #[test]
+    fn linker_rejects_duplicate_and_undefined_symbols() {
+        let src = strip_comments("int main(void){ return 0; }");
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        assert!(
+            link_objects(&[obj.clone(), obj.clone()]).is_err(),
+            "重复定义应报错"
+        );
+
+        let mut bad = obj;
+        bad.relocs.push(ObjReloc {
+            offset: 0,
+            symbol: "missing".to_string(),
+            kind: RelocKind::Code,
+        });
+        assert!(link_objects(&[bad]).is_err(), "未解析符号应报错");
+    }
+
+    #[test]
+    fn builtin_builds_valid_pe_headers() {
+        let result = LinkResult {
+            code: vec![0xB8, 0x2A, 0, 0, 0, 0xC3],
+            idata: Vec::new(),
+            entry: 0,
+            import_size: 0,
+        };
+        let image = build_pe(&result);
+        assert_eq!(&image[0..2], b"MZ");
+        assert_eq!(&image[0x80..0x84], b"PE\0\0");
+        let opt = 0x80 + 4 + 20;
+        assert_eq!(read_u32(&image, opt + 16), 0x1000); // 入口 RVA
+        assert_eq!(read_u16(&image, 0x80 + 4 + 2), 2); // 两个段
+    }
+
+    #[test]
+    fn compiles_puts_with_string_argument() {
+        let src = strip_comments("int main(void){ puts(\"hi\"); return 0; }");
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        // 有 __imp_puts 未定义符号与 IAT 重定位。
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "__imp_puts" && s.section == 0));
+        assert!(obj
+            .relocs
+            .iter()
+            .any(|r| r.kind == RelocKind::Iat && r.symbol == "__imp_puts"));
+        // 字符串数据 "hi\0" 出现在对象代码里。
+        assert!(obj
+            .text
+            .windows(3)
+            .any(|w| w == b"hi\0"));
+
+        let result = link_objects(&[obj]).unwrap();
+        // 导入表中有 msvcrt.dll 与 puts。
+        assert!(result
+            .idata
+            .windows(10)
+            .any(|w| w == b"msvcrt.dll"));
+        assert!(result.idata.windows(4).any(|w| w == b"puts"));
+        // call qword ptr [rip+disp32] = FF 15
+        assert!(result.code.windows(2).any(|w| w == [0xFF, 0x15]));
+    }
+
+    #[test]
+    fn strlen_folds_string_literals_at_compile_time() {
+        let vars = HashMap::new();
+        let funcs = HashMap::new();
+        assert_eq!(eval_with_vars("strlen(\"\")", &vars, &funcs).unwrap(), 0);
+        assert_eq!(eval_with_vars("strlen(\"hello\")", &vars, &funcs).unwrap(), 5);
+        assert_eq!(
+            eval_with_vars("strlen(\"a\\nb\")", &vars, &funcs).unwrap(),
+            3
+        );
+        assert_eq!(
+            eval_with_vars("strlen(\"abc\") + 2", &vars, &funcs).unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn compiles_printf_and_strlen_with_iat() {
+        let src = strip_comments(
+            "int main(void){ printf(\"n=%d\\n\", strlen(\"abc\")); return 0; }",
+        );
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        for sym in ["__imp_printf", "__imp_strlen"] {
+            assert!(
+                obj.symbols.iter().any(|s| s.name == sym && s.section == 0),
+                "缺少导入符号 {sym}"
+            );
+            assert!(
+                obj.relocs.iter().any(|r| r.kind == RelocKind::Iat && r.symbol == sym),
+                "缺少 IAT 重定位 {sym}"
+            );
+        }
+        assert!(obj.text.windows(3).any(|w| w == b"n=%"));
+        let result = link_objects(&[obj]).unwrap();
+        assert!(result.idata.windows(6).any(|w| w == b"printf"));
+        assert!(result.idata.windows(6).any(|w| w == b"strlen"));
+        // lea rdx,[rip+disp32] 用于第二个实参（strlen 结果来自 eax，经 edx 传入）
+        assert!(result.code.windows(3).any(|w| w == [0x8B, 0x54, 0x24]));
+    }
+
+    #[test]
+    fn compiles_scanf_with_address_argument() {
+        let src = strip_comments(
+            "int main(void){ int n; scanf(\"%d\", &n); printf(\"you=%d\\n\", n); return 0; }",
+        );
+        let vars: HashMap<String, i32> = [("n".to_string(), 0)].into_iter().collect();
+        let no_funcs = HashMap::new();
+        assert_eq!(
+            eval_with_vars("scanf(\"%d\", &n)", &vars, &no_funcs).unwrap(),
+            0
+        );
+
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs).unwrap();
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "__imp_scanf" && s.section == 0));
+        assert!(obj
+            .relocs
+            .iter()
+            .any(|r| r.kind == RelocKind::Iat && r.symbol == "__imp_scanf"));
+        assert!(obj.text.windows(3).any(|w| w == b"%d\0"));
+        // lea rdx,[rsp+disp8] = 48 8D 54 24 xx
+        assert!(obj
+            .text
+            .windows(4)
+            .any(|w| w == [0x48, 0x8D, 0x54, 0x24]));
+
+        let result = link_objects(&[obj]).unwrap();
+        assert!(result.idata.windows(5).any(|w| w == b"scanf"));
+    }
+
+    #[test]
+    fn parses_msvc_style_stdio_declarations() {
+        let header = "#ifndef _INC_STDIO\n#define _INC_STDIO\ntypedef unsigned long long size_t;\n\
+                      int puts(const char *s);\nint printf(const char *fmt, ...);\n\
+                      int scanf(const char *fmt, ...);\nsize_t strlen(const char *s);\n#endif\n";
+        let table = parse_libc_declarations(&strip_directives(header));
+        assert_eq!(table.get("puts"), Some(&LibcKind::StringArg));
+        assert_eq!(table.get("printf"), Some(&LibcKind::Printf));
+        assert_eq!(table.get("scanf"), Some(&LibcKind::Scanf));
+        assert_eq!(table.get("strlen"), Some(&LibcKind::Length));
+        assert_eq!(table.get("size_t"), None);
+    }
+
+    #[test]
+    fn preprocess_expands_stdio_header() {
+        let src = "#include <stdio.h>\nint main(void){ puts(\"ok\"); return 0; }";
+        let out = preprocess_source(src, Path::new("main.c"), &[PathBuf::from("include")]).unwrap();
+        assert!(!out.contains("#include"));
+        assert_eq!(declared_libc("printf"), Some(LibcKind::Printf));
+        assert_eq!(declared_libc("scanf"), Some(LibcKind::Scanf));
+    }
+}

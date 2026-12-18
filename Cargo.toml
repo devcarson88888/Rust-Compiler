@@ -1,0 +1,7 @@
+[package]
+name = "rcl"
+version = "0.0.1"
+edition = "2021"
+description = "Minimal MSVC-style C compiler/linker argument parser stub used by Rust tooling"
+
+[dependencies]
