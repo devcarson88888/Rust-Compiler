@@ -123,8 +123,9 @@ source.c
 | 6b | libc 扩展：`printf` / `strlen`（✅ 已完成 2026-12-18） | `printf("n=%d\n", strlen("abc"))` 输出并正确退出；`%d`/`%s`、字符串参数进任意参数寄存器、变参 AL=0 |
 | 6c | 头文件驱动的 libc + `scanf("%d", &变量)`（✅ 已完成 2026-12-18） | `rcl/include/` 收录 mingw-w64 公共领域 `stdio.h` 及其依赖头；解析器不再硬编码 scanf 命令；`guessnumber.c` 打印提示、从 stdin 读整数并输出 `You guessed: N` |
 | 6d | C++ 子集前端（阶段 I 起步，✅ 已完成 2026-12-18） | `.cpp` 源文件；`bool`/`true`/`false`；函数重载（按参数个数）；`class`/`struct` 对象实例（`Math m;`，栈上字段布局）、普通成员函数经对象调用并隐式传 `this`（RCX）、`this->field` 读写；只有 `static` 方法可用 `Class::method()`；MSVC 风格名字改编（全局 `YA`/静态成员 `SA`/实例成员 `QEAA`）写进 COFF 符号表，跨 `.cpp` 按改编名链接。`cppdemo.cpp` 退出码 94、跨文件 `cpp_link.exe` 退出码 37；暂不含构造/析构/继承/模板 |
+| 6e | C 语法与运算符补全（✅ 已完成 2026-12-18） | 编译期 `ExprParser` 与运行时 `RtExpr` 同步扩展到完整优先级链：`%` `/`、按位 `& \| ^ ~ << >>`、比较 `< <= == != > >=`、逻辑 `&& \|\| !`（`&&`/`\|\|` 短路，用 rel32 patch）、三元 `?:`。语句层：自增自减 `++ --`、复合赋值 `+= -= *= /= %= &= \|= ^= <<= >>=`（展开为 `a = a op b`）；`do/while` 后测试循环；`break`/`continue`（`LOOP_STACK` + 编译期信号）；`switch/case/default`（case 比较跳转 + 隐式 break）；一维数组 `int a[N]` + `a[i]` 读写（`[rsp+rax*4+base]` SIB 寻址）。新增 `examples/allfeatures.c` 综合样例退出码 81；`cargo test` 32 项全过 |
 
-完成这 6 步后，RCL 才从“表达式玩具”变成**真正的最小 C 工具链**；6d 在此之上开出第一个可运行的 C++ 子集。
+完成这 6 步后，RCL 才从“表达式玩具”变成**真正的最小 C 工具链**；6d 在此之上开出第一个可运行的 C++ 子集，6e 补全 C 语法与运算符。
 
 ---
 
@@ -149,7 +150,8 @@ source.c
 6. libc：`puts("ok"); return 0;` → 控制台输出 `ok`，退出码 0（✅ 已验证：`puts("hi")`→输出 hi/退出 0；多次输出+`\n` 转义→逐行输出/退出 7；跨文件+puts+obj 链接→start/from lib/退出 42）。
 7. libc 扩展：`printf("hello %d\n", 42)` → 输出 `hello 42`；`return strlen("hello")` → 退出码 5（✅ 已验证：`printf` `%d`/`%s`、字符串实参进 R8、`strlen` 编译期折叠与运行时 IAT 调用、`printf`+`strlen` 混合、跨文件/obj 链接均正确）。
 8. libc 输入：`guessnumber.c` 用 `#include <stdio.h>`（mingw-w64 公共领域真头文件）+ `scanf("%d", &guess)` 读取标准输入 → 输出 `Guess the number!` / `Please input your guess.` / `You guessed: 42`（✅ 已验证：管道输入 42，退出码 0；依赖头齐全，编译无警告）。DLL 仍用 Windows 自带的 msvcrt.dll，不打包系统 DLL。
-9. C++ 子集：`examples/cppdemo.cpp` 用 `.cpp` + `bool`/重载/对象实例 `m.twice(4)`/`this->value`/`static` 方法 `StaticMath::twice(4)` → 退出码 94 = 5+6+8+30+8+30+7（✅ 已验证）；非静态方法用 `Class::method()` 报错退出码 1；跨文件 `cpp_main.cpp`+`cpp_math.cpp` 按静态成员改编名链接 → 退出码 37 = 25+12。`cargo test` 30 项全过。另修复表达式临时槽：同层顺序运算复用同一槽，长连加不再耗尽槽位。
+9. C++ 子集：`examples/cppdemo.cpp` 用 `.cpp` + `bool`/重载/对象实例 `m.twice(4)`/`this->value`/`static` 方法 `StaticMath::twice(4)` → 退出码 94 = 5+6+8+30+8+30+7（✅ 已验证）；非静态方法用 `Class::method()` 报错退出码 1；跨文件 `cpp_main.cpp`+`cpp_math.cpp` 按静态成员改编名链接 → 退出码 37 = 25+12。另修复表达式临时槽：同层顺序运算复用同一槽，长连加不再耗尽槽位。
+10. 语法补全：`examples/allfeatures.c` 综合数组/取模/`&&`/三元/`switch`/复合赋值 → 退出码 81（✅ 已验证）。逐项验证：`17%5`=2、`1<<4`=16、`6&3`=2、`~0+1`=0、`!0`=1、比较与逻辑 13 项、短路副作用（`0 && five()` 右侧不执行）、自增自减/复合赋值 14 项、`do/while` 与 `break/continue` 7 项、`switch/case/default` 6 项、三元含嵌套 6 项、数组读写 5 项，全部正确。`cargo test` 32 项全过。
 
 ---
 

@@ -106,14 +106,21 @@ You guessed: 42
 
 - 多个 `int` 函数，最多 4 个 `int` 形参，遵循 **Microsoft x64 ABI**（RCX/RDX/R8/R9 传参 + shadow space）
 - `int` 局部变量、赋值、`return`
-- 控制流：`if / else`、`while`、`for`
-- 比较运算：`<` `<=` `==` `!=` `>` `>=`，以及基础算术
+- **算术运算**：`+` `-` `*` `/` `%`，一元 `-` `+`
+- **按位运算**：`&` `|` `^` `~` `<<` `>>`
+- **比较运算**：`<` `<=` `==` `!=` `>` `>=`
+- **逻辑运算**：`&&` `||` `!`（`&&` / `||` 为短路求值）；**三元**：`cond ? a : b`
+- 控制流：`if / else`、`while`、`for`、**`do / while`**、**`break` / `continue`**、**`switch / case / default`**
+- **自增自减**：`i++` `++i` `i--` `--i`；**复合赋值**：`+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`
+- **一维数组**：`int a[N];` 与 `a[i]` 读写（N 为 1..64 常量；下标运行时求值）
 - 标准注释 `/* ... */` 与 `// ...`
 - 库函数由**头文件声明驱动**：`#include <stdio.h>` 提供
   - `puts(const char*)` — 输出字符串
   - `printf(const char*, ...)` — 支持 `%d` / `%s`，格式串后最多 3 个实参
   - `scanf("%d", &变量)` — 从 stdin 读整数写回局部变量
   - `strlen(const char*)` — 字面量编译期折叠，其余通过 IAT 调用
+
+综合样例 `examples/allfeatures.c` 覆盖上述语法，退出码 81。当前**暂不支持**：逗号表达式、多维数组、指针、函数递归、浮点、`goto`。局部数组与变量共用栈帧，数组较大时可能与表达式临时槽冲突，建议小数组（≤ 8）。
 
 头文件来自 **mingw-w64（Public Domain）**，含依赖头与 `DISCLAIMER.PD` 许可证声明；`strlen` 的兼容声明补在 `stdio.h` 末尾。
 
@@ -168,7 +175,41 @@ rcl.exe examples/cppdemo.cpp -Fecppdemo.exe
 
 ---
 
-## 5. 目录结构
+## 5. make all — 编译全部 C / C++ 样例
+
+仓库根目录的 `Makefile` 用 GNU make 驱动 RCL，把 `examples/` 下所有 `.c`
+与 `.cpp` 各编译成 exe 和 obj。从 `rcl/` 目录运行：
+
+```bash
+make            # 等价于 make all
+make all
+make clean      # 删除 build/
+make rebuild    # clean + all
+```
+
+若系统 PATH 里没有 make，可用 w64devkit 自带的，例如：
+
+```bash
+"/c/Users/Administrator/新建文件夹/w64devkit/bin/make.exe" all
+```
+
+`Makefile` 会在缺少 `target/release/rcl.exe` 时自动执行 `cargo build --release`
+先构建编译器。`rcl.exe` 是 Windows 程序，只接受相对 / Windows 路径，
+Makefile 全部使用相对路径，规避 Git Bash 的 `/c/...` 路径问题。
+
+产物：
+
+```
+build/
+├── exe/    guessnumber.exe  cppdemo.exe   # 可执行程序
+└── obj/    guessnumber.obj  cppdemo.obj   # COFF 目标文件
+```
+
+支持增量构建：源码未改动时再次 `make` 会跳过。
+
+---
+
+## 6. 目录结构
 
 ```
 rcl/
@@ -177,7 +218,10 @@ rcl/
 │   ├── stdio.h
 │   └── ...
 ├── examples/
-│   └── guessnumber.c    # 猜数字示例
+│   ├── guessnumber.c    # 猜数字示例 (C)
+│   ├── allfeatures.c    # 新语法综合示例 (C)，退出码 81
+│   └── cppdemo.cpp      # 对象/this/static 示例 (C++)
+├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态
 ├── Cargo.toml
 └── README.md
@@ -187,6 +231,6 @@ rcl/
 
 ---
 
-## 6. 许可证
+## 7. 许可证
 
 头文件来自 mingw-w64，属公共领域，见 `include/DISCLAIMER.PD` 与 `include/DISCLAIMER`。RCL 本身代码按仓库协议使用。

@@ -1105,6 +1105,12 @@ impl<'a> ExprParser<'a> {
         }
     }
 
+    /// 判断当前位置是否是双字节运算符 a b（跳过空白），不消费。
+    fn at2(&mut self, a: u8, b: u8) -> bool {
+        self.skip();
+        self.src.get(self.pos) == Some(&a) && self.src.get(self.pos + 1) == Some(&b)
+    }
+
     fn identifier(&mut self) -> Option<String> {
         self.skip();
         let start = self.pos;
@@ -1162,11 +1168,180 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse(&mut self) -> Result<i32, String> {
-        let value = self.add()?;
+        let value = self.ternary()?;
         self.skip();
         if self.pos != self.src.len() {
             let rest = String::from_utf8_lossy(&self.src[self.pos..]);
             return Err(format!("表达式有无法识别的内容: {rest}"));
+        }
+        Ok(value)
+    }
+
+    /// 条件三元运算符 cond ? a : b。cond 用逻辑层，分支可递归三元。
+    fn ternary(&mut self) -> Result<i32, String> {
+        let cond = self.log_or()?;
+        if !self.eat(b'?') {
+            return Ok(cond);
+        }
+        let yes = self.ternary()?;
+        if !self.eat(b':') {
+            return Err("三元运算符缺少 :".to_string());
+        }
+        let no = self.ternary()?;
+        Ok(if cond != 0 { yes } else { no })
+    }
+
+    /// 逻辑或 ||（短路）。
+    fn log_or(&mut self) -> Result<i32, String> {
+        let mut value = self.log_and()?;
+        loop {
+            if !self.at2(b'|', b'|') {
+                break;
+            }
+            self.pos += 2;
+            let rhs = self.log_and()?;
+            value = if value != 0 || rhs != 0 { 1 } else { 0 };
+        }
+        Ok(value)
+    }
+
+    /// 逻辑与 &&（短路）。
+    fn log_and(&mut self) -> Result<i32, String> {
+        let mut value = self.bit_or()?;
+        loop {
+            if !self.at2(b'&', b'&') {
+                break;
+            }
+            self.pos += 2;
+            let rhs = self.bit_or()?;
+            value = if value != 0 && rhs != 0 { 1 } else { 0 };
+        }
+        Ok(value)
+    }
+
+    fn bit_or(&mut self) -> Result<i32, String> {
+        let mut value = self.bit_xor()?;
+        loop {
+            // 双字符 || 由 log_or 处理，这里只认单个 |
+            if self.at2(b'|', b'|') {
+                break;
+            }
+            if self.peek() == Some(b'|') {
+                self.pos += 1;
+                value |= self.bit_xor()?;
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn bit_xor(&mut self) -> Result<i32, String> {
+        let mut value = self.bit_and()?;
+        loop {
+            if self.peek() == Some(b'^') {
+                self.pos += 1;
+                value ^= self.bit_and()?;
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn bit_and(&mut self) -> Result<i32, String> {
+        let mut value = self.equality()?;
+        loop {
+            // 双字符 && 由 log_and 处理，这里只认单个 &
+            if self.at2(b'&', b'&') {
+                break;
+            }
+            if self.peek() == Some(b'&') {
+                self.pos += 1;
+                value &= self.equality()?;
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn equality(&mut self) -> Result<i32, String> {
+        let mut value = self.relational()?;
+        loop {
+            let op = if self.at2(b'=', b'=') {
+                Some(2)
+            } else if self.at2(b'!', b'=') {
+                Some(3)
+            } else {
+                None
+            };
+            match op {
+                Some(2) => {
+                    self.pos += 2;
+                    value = if value == self.relational()? { 1 } else { 0 };
+                }
+                Some(3) => {
+                    self.pos += 2;
+                    value = if value != self.relational()? { 1 } else { 0 };
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn relational(&mut self) -> Result<i32, String> {
+        let mut value = self.shift()?;
+        loop {
+            let op = if self.at2(b'<', b'=') {
+                Some(2)
+            } else if self.at2(b'>', b'=') {
+                Some(3)
+            } else if self.peek() == Some(b'<') {
+                Some(4)
+            } else if self.peek() == Some(b'>') {
+                Some(5)
+            } else {
+                None
+            };
+            match op {
+                Some(2) => {
+                    self.pos += 2;
+                    value = if value <= self.shift()? { 1 } else { 0 };
+                }
+                Some(3) => {
+                    self.pos += 2;
+                    value = if value >= self.shift()? { 1 } else { 0 };
+                }
+                Some(4) => {
+                    self.pos += 1;
+                    value = if value < self.shift()? { 1 } else { 0 };
+                }
+                Some(5) => {
+                    self.pos += 1;
+                    value = if value > self.shift()? { 1 } else { 0 };
+                }
+                _ => break,
+            }
+        }
+        Ok(value)
+    }
+
+    fn shift(&mut self) -> Result<i32, String> {
+        let mut value = self.add()?;
+        loop {
+            if self.at2(b'<', b'<') {
+                self.pos += 2;
+                let n = (self.add()? as u32) & 31;
+                value = value.wrapping_shl(n) as i32;
+            } else if self.at2(b'>', b'>') {
+                self.pos += 2;
+                let n = (self.add()? as u32) & 31;
+                value = value >> n;
+            } else {
+                break;
+            }
         }
         Ok(value)
     }
@@ -1205,6 +1380,14 @@ impl<'a> ExprParser<'a> {
                     }
                     value /= rhs;
                 }
+                Some(b'%') => {
+                    self.pos += 1;
+                    let rhs = self.unary()?;
+                    if rhs == 0 {
+                        return Err("取模运算除数为零".to_string());
+                    }
+                    value %= rhs;
+                }
                 _ => break,
             }
         }
@@ -1219,13 +1402,25 @@ impl<'a> ExprParser<'a> {
         if self.eat(b'+') {
             return self.unary();
         }
+        // 逻辑非 !（避免与 != 混淆）；按位取反 ~。
+        if self.peek() == Some(b'!') && !self.at2(b'!', b'=') {
+            self.pos += 1;
+            return Ok(if self.unary()? == 0 { 1 } else { 0 });
+        }
+        if self.eat(b'~') {
+            return Ok(!self.unary()?);
+        }
+        // 前缀自增/自减 ++i / --i（副作用在编译期模拟中直接生效需左值，见运行时处理）。
+        if self.at2(b'+', b'+') || self.at2(b'-', b'-') {
+            return Err("编译期表达式暂不支持前缀 ++/--，请在语句中使用".to_string());
+        }
         if self.peek() == Some(b'"') {
             // 编译期不解释字符串内容，占位为 0；实际值在运行时生成。
             self.skip_string_literal()?;
             return Ok(0);
         }
         if self.eat(b'(') {
-            let value = self.add()?;
+            let value = self.ternary()?;
             if !self.eat(b')') {
                 return Err("缺少 )".to_string());
             }
@@ -1323,6 +1518,19 @@ impl<'a> ExprParser<'a> {
                 }
                 let args = self.parse_args_compile()?;
                 return call_function(&name, &args, self.funcs, 0);
+            }
+            // 数组下标读取 a[const]：编译期用 "a[idx]" 作为模拟键。
+            if self.eat(b'[') {
+                let idx = self.add()?;
+                if !self.eat(b']') {
+                    return Err("数组下标缺少 ]".to_string());
+                }
+                let key = format!("{name}[{idx}]");
+                return self
+                    .vars
+                    .get(&key)
+                    .copied()
+                    .ok_or_else(|| format!("数组元素未初始化: {key}"));
             }
             return self
                 .vars
@@ -1491,6 +1699,23 @@ enum Stmt {
         step: Option<String>,
         body: Vec<Stmt>,
     },
+    /// do { body } while (cond); —— 后测试循环，body 至少执行一次。
+    DoWhile {
+        lhs: String,
+        op: CmpOp,
+        rhs: String,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
+    /// int a[N]; —— 栈上连续 int 数组（当前仅支持常量下标读写）。
+    ArrayDecl { name: String, size: usize },
+    /// switch (expr) { case N: ...; default: ... }
+    Switch {
+        expr: String,
+        cases: Vec<(i32, Vec<Stmt>)>,
+        default: Option<Vec<Stmt>>,
+    },
     Block(Vec<Stmt>),
 }
 
@@ -1638,6 +1863,104 @@ fn parse_inline_stmt(text: &str) -> Result<Stmt, String> {
     parse_stmt(bytes, &mut pos)
 }
 
+/// 解析 switch 的 `{ ... }` 主体，切成 case/default 段。
+/// 返回 (cases, default)；每段用 parse_stmts 解析成语句序列。
+fn parse_switch_body(bytes: &[u8]) -> Result<(Vec<(i32, Vec<Stmt>)>, Option<Vec<Stmt>>), String> {
+    // 先在顶层（大括号深度 0、跳过字符串）找出所有标签位置。
+    enum Label {
+        Case(i32, usize), // 值, 冒号后的位置
+        Default(usize),
+    }
+    let mut labels: Vec<(usize, Label)> = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && !in_str {
+            if starts_with_keyword(bytes, i, b"case") {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                // 读取整数常量（可带负号）
+                let val_start = j;
+                if j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == val_start || (bytes[val_start] == b'-' && j == val_start + 1) {
+                    return Err("case 后缺少整数常量".to_string());
+                }
+                let val_text = std::str::from_utf8(&bytes[val_start..j])
+                    .map_err(|e| e.to_string())?;
+                let val = val_text.parse::<i32>().map_err(|_| "case 常量无效".to_string())?;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b':') {
+                    return Err("case 常量后缺少 :".to_string());
+                }
+                labels.push((i, Label::Case(val, j + 1)));
+                i = j + 1;
+                continue;
+            }
+            if starts_with_keyword(bytes, i, b"default") {
+                let mut j = i + 7;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b':') {
+                    return Err("default 后缺少 :".to_string());
+                }
+                labels.push((i, Label::Default(j + 1)));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut cases = Vec::new();
+    let mut default = None;
+    for (idx, (_, label)) in labels.iter().enumerate() {
+        let body_end = labels
+            .get(idx + 1)
+            .map(|(next_start, _)| *next_start)
+            .unwrap_or(bytes.len());
+        let body_start = match label {
+            Label::Case(_, p) | Label::Default(p) => *p,
+        };
+        let segment = &bytes[body_start..body_end];
+        let mut sp = 0usize;
+        let stmts = parse_stmts(segment, &mut sp)?;
+        match label {
+            Label::Case(val, _) => cases.push((*val, stmts)),
+            Label::Default(_) => default = Some(stmts),
+        }
+    }
+    Ok((cases, default))
+}
+
 fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
     skip_ws(bytes, pos);
     if *pos >= bytes.len() {
@@ -1690,6 +2013,80 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
             then,
             els,
         });
+    }
+
+    if starts_with_keyword(bytes, *pos, b"break") {
+        *pos += 5;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b';') {
+            *pos += 1;
+        }
+        return Ok(Stmt::Break);
+    }
+    if starts_with_keyword(bytes, *pos, b"continue") {
+        *pos += 8;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b';') {
+            *pos += 1;
+        }
+        return Ok(Stmt::Continue);
+    }
+
+    if starts_with_keyword(bytes, *pos, b"switch") {
+        *pos += 6;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return Err("switch 缺少 (".to_string());
+        }
+        let close = find_close(bytes, *pos, b'(', b')')?;
+        let expr = std::str::from_utf8(&bytes[*pos + 1..close])
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+        *pos = close + 1;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'{') {
+            return Err("switch 缺少 {".to_string());
+        }
+        let body_close = find_close(bytes, *pos, b'{', b'}')?;
+        let inner = &bytes[*pos + 1..body_close];
+        *pos = body_close + 1;
+        let (cases, default) = parse_switch_body(inner)?;
+        return Ok(Stmt::Switch {
+            expr,
+            cases,
+            default,
+        });
+    }
+
+    if starts_with_keyword(bytes, *pos, b"do") {
+        *pos += 2;
+        skip_ws(bytes, pos);
+        let body_stmt = parse_stmt(bytes, pos)?;
+        let body = match body_stmt {
+            Stmt::Block(v) => v,
+            other => vec![other],
+        };
+        skip_ws(bytes, pos);
+        if !starts_with_keyword(bytes, *pos, b"while") {
+            return Err("do 之后缺少 while".to_string());
+        }
+        *pos += 5;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) != Some(&b'(') {
+            return Err("do-while 缺少 (".to_string());
+        }
+        let close = find_close(bytes, *pos, b'(', b')')?;
+        let cond = std::str::from_utf8(&bytes[*pos + 1..close])
+            .map_err(|e| e.to_string())?
+            .trim();
+        let (lhs, op, rhs) = split_condition(cond)?;
+        *pos = close + 1;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b';') {
+            *pos += 1;
+        }
+        return Ok(Stmt::DoWhile { lhs, op, rhs, body });
     }
 
     if starts_with_keyword(bytes, *pos, b"while") {
@@ -1777,6 +2174,26 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         let decl = std::str::from_utf8(&bytes[*pos..end])
             .map_err(|e| e.to_string())?
             .trim();
+        // 数组声明：int a[N];（只支持常量大小，暂不支持初始化列表）
+        if let Some(lb) = decl.find('[') {
+            let name = decl[..lb].trim();
+            let rb = decl.rfind(']').ok_or("数组声明缺少 ]")?;
+            let size_text = decl[lb + 1..rb].trim();
+            let size = size_text
+                .parse::<usize>()
+                .map_err(|_| format!("数组大小必须是正整数常量: {size_text}"))?;
+            if size == 0 || size > 64 {
+                return Err("数组大小必须在 1..64 之间".to_string());
+            }
+            if !is_ident_name(name) {
+                return Err(format!("无效的数组名: {name}"));
+            }
+            *pos = end + 1;
+            return Ok(Stmt::ArrayDecl {
+                name: name.to_string(),
+                size,
+            });
+        }
         let (name, init) = match split_once_unquoted(decl, '=') {
             Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
             None => (decl.to_string(), None),
@@ -1806,12 +2223,90 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         .map_err(|e| e.to_string())?
         .trim();
     *pos = end + 1;
+
+    // 自增 / 自减语句：i++ / ++i / i-- / --i（等价于 i = i ± 1）。
+    if let Some(name) = text.strip_suffix("++").map(str::trim) {
+        if is_ident_name(name) {
+            return Ok(Stmt::Assign {
+                name: name.to_string(),
+                expr: format!("{name} + 1"),
+            });
+        }
+    }
+    if let Some(name) = text.strip_prefix("++").map(str::trim) {
+        if is_ident_name(name) {
+            return Ok(Stmt::Assign {
+                name: name.to_string(),
+                expr: format!("{name} + 1"),
+            });
+        }
+    }
+    if let Some(name) = text.strip_suffix("--").map(str::trim) {
+        if is_ident_name(name) {
+            return Ok(Stmt::Assign {
+                name: name.to_string(),
+                expr: format!("{name} - 1"),
+            });
+        }
+    }
+    if let Some(name) = text.strip_prefix("--").map(str::trim) {
+        if is_ident_name(name) {
+            return Ok(Stmt::Assign {
+                name: name.to_string(),
+                expr: format!("{name} - 1"),
+            });
+        }
+    }
+
+    // 复合赋值：i += e / -= / *= / /= / %= / &= / |= / ^= / <<= / >>=
+    // split_once_unquoted 已把末尾的 '=' 去掉，因此 lhs 形如 "i +"。
+    // 展开成 i = i op e，复用既有 Assign 的编译期模拟与运行时生成。
+    let compound_ops: &[(&str, &str)] = &[
+        ("<<", "<<"),
+        (">>", ">>"),
+        ("+", "+"),
+        ("-", "-"),
+        ("*", "*"),
+        ("/", "/"),
+        ("%", "%"),
+        ("&", "&"),
+        ("|", "|"),
+        ("^", "^"),
+    ];
+    if let Some((lhs, rhs)) = split_once_unquoted(text, '=') {
+        for (tok, op) in compound_ops {
+            if lhs.trim_end().ends_with(tok) {
+                let name = lhs.trim_end().trim_end_matches(tok).trim();
+                let is_array_subscript =
+                    name.ends_with(']') && name.contains('[') && name.find('[').map(|p| is_ident_name(name[..p].trim())).unwrap_or(false);
+                if is_ident_name(name) || is_array_subscript {
+                    return Ok(Stmt::Assign {
+                        name: name.to_string(),
+                        expr: format!("{name} {op} {}", rhs.trim()),
+                    });
+                }
+            }
+        }
+    }
+
     if let Some((name, expr)) = split_once_unquoted(text, '=') {
+        let name = name.trim();
         // 排除比较运算里的 == / != / <= / >=，只把真正的赋值当赋值语句。
-        return Ok(Stmt::Assign {
-            name: name.trim().to_string(),
-            expr: expr.trim().to_string(),
-        });
+        // 左值可以是普通标识符、C++ 成员引用（obj.field / this->field）或数组下标 a[i]。
+        let is_subscript = {
+            let t = name.trim();
+            t.ends_with(']') && t.contains('[') && {
+                let lb = t.find('[').unwrap();
+                is_ident_name(t[..lb].trim())
+            }
+        };
+        let valid_lvalue = is_ident_name(name) || parse_member_ref(name).is_some() || is_subscript;
+        if valid_lvalue && !expr.starts_with('=') {
+            return Ok(Stmt::Assign {
+                name: name.to_string(),
+                expr: expr.trim().to_string(),
+            });
+        }
     }
     if text.contains('(') {
         return Ok(Stmt::Expr(text.to_string()));
@@ -1848,6 +2343,17 @@ fn collect_slots(
                 slots.insert(name.clone(), *next_offset);
                 *next_offset += 4;
             }
+            Stmt::ArrayDecl { name, size } => {
+                if slots.contains_key(name) {
+                    return Err(format!("变量重复定义: {name}"));
+                }
+                let bytes = (*size as u8) * 4;
+                if *next_offset + bytes > 0x70 {
+                    return Err("局部数组过大".to_string());
+                }
+                slots.insert(name.clone(), *next_offset);
+                *next_offset += bytes;
+            }
             Stmt::ObjDecl { name, class } => {
                 if slots.contains_key(name) {
                     return Err(format!("变量重复定义: {name}"));
@@ -1870,6 +2376,15 @@ fn collect_slots(
                 }
             }
             Stmt::While { body, .. } => collect_slots(body, slots, next_offset)?,
+            Stmt::DoWhile { body, .. } => collect_slots(body, slots, next_offset)?,
+            Stmt::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    collect_slots(body, slots, next_offset)?;
+                }
+                if let Some(body) = default {
+                    collect_slots(body, slots, next_offset)?;
+                }
+            }
             Stmt::For { init, body, .. } => {
                 if let Some(init_stmt) = init {
                     collect_slots(std::slice::from_ref(init_stmt.as_ref()), slots, next_offset)?;
@@ -1902,6 +2417,14 @@ fn eval_condition(
     })
 }
 
+fn take_flow() -> FlowSignal {
+    FLOW_SIGNAL.with(|f| {
+        let v = f.get();
+        f.set(FlowSignal::Normal);
+        v
+    })
+}
+
 fn simulate(
     stmts: &[Stmt],
     values: &mut HashMap<String, i32>,
@@ -1920,6 +2443,11 @@ fn simulate(
                 // 对象本身不是 int：编译期模拟只占位，字段读写模拟为 0。
                 values.insert(name.clone(), 0);
             }
+            Stmt::ArrayDecl { name, size } => {
+                for i in 0..*size {
+                    values.insert(format!("{name}[{i}]"), 0);
+                }
+            }
             Stmt::Assign { name, expr } => {
                 let value = eval_with_vars(expr, values, funcs)?;
                 values.insert(name.clone(), value);
@@ -1929,6 +2457,14 @@ fn simulate(
                 let _ = eval_with_vars(expr, values, funcs)?;
             }
             Stmt::Return(expr) => return Ok(Some(eval_with_vars(expr, values, funcs)?)),
+            Stmt::Break => {
+                FLOW_SIGNAL.with(|f| f.set(FlowSignal::Break));
+                return Ok(None);
+            }
+            Stmt::Continue => {
+                FLOW_SIGNAL.with(|f| f.set(FlowSignal::Continue));
+                return Ok(None);
+            }
             Stmt::If {
                 lhs,
                 op,
@@ -1945,8 +2481,16 @@ fn simulate(
                 } else {
                     None
                 };
+                // 分支内的赋值需回写到外层（模拟值与运行时一致）。
+                if taken || els.is_some() {
+                    *values = branch_values;
+                }
                 if result.is_some() {
                     return Ok(result);
+                }
+                // break/continue 由分支产生时向上传播给最近的循环。
+                if FLOW_SIGNAL.with(|f| f.get()) != FlowSignal::Normal {
+                    return Ok(None);
                 }
             }
             Stmt::While {
@@ -1962,7 +2506,35 @@ fn simulate(
                         break;
                     }
                     if let Some(value) = simulate(body, &mut loop_values, funcs)? {
+                        *values = loop_values;
                         return Ok(Some(value));
+                    }
+                    match take_flow() {
+                        FlowSignal::Break => break,
+                        FlowSignal::Continue | FlowSignal::Normal => {}
+                    }
+                }
+                *values = loop_values;
+            }
+            Stmt::DoWhile {
+                lhs,
+                op,
+                rhs,
+                body,
+            } => {
+                const MAX_ITERATIONS: usize = 100_000;
+                let mut loop_values = values.clone();
+                for _ in 0..MAX_ITERATIONS {
+                    if let Some(value) = simulate(body, &mut loop_values, funcs)? {
+                        *values = loop_values;
+                        return Ok(Some(value));
+                    }
+                    match take_flow() {
+                        FlowSignal::Break => break,
+                        FlowSignal::Continue | FlowSignal::Normal => {}
+                    }
+                    if !eval_condition(lhs, op, rhs, &loop_values, funcs)? {
+                        break;
                     }
                 }
                 *values = loop_values;
@@ -1986,9 +2558,35 @@ fn simulate(
                     if let Some(value) = simulate(body, values, funcs)? {
                         return Ok(Some(value));
                     }
+                    let flow = take_flow();
+                    if flow == FlowSignal::Break {
+                        break;
+                    }
+                    // Continue 仍要执行 step。
                     if let Some(step_text) = step {
                         let step_stmt = parse_inline_stmt(step_text)?;
                         simulate(std::slice::from_ref(&step_stmt), values, funcs)?;
+                    }
+                }
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                let key = eval_with_vars(expr, values, funcs)?;
+                let chosen = cases
+                    .iter()
+                    .find(|(val, _)| *val == key)
+                    .map(|(_, body)| body)
+                    .or(default.as_ref());
+                if let Some(body) = chosen {
+                    if let Some(value) = simulate(body, values, funcs)? {
+                        return Ok(Some(value));
+                    }
+                    // switch 内的 break 到此为止（被 switch 消费）；continue 向上传播。
+                    if FLOW_SIGNAL.with(|f| f.get()) == FlowSignal::Break {
+                        FLOW_SIGNAL.with(|f| f.set(FlowSignal::Normal));
                     }
                 }
             }
@@ -1996,10 +2594,28 @@ fn simulate(
                 if let Some(value) = simulate(inner, values, funcs)? {
                     return Ok(Some(value));
                 }
+                if FLOW_SIGNAL.with(|f| f.get()) != FlowSignal::Normal {
+                    return Ok(None);
+                }
             }
         }
     }
     Ok(None)
+}
+
+/// 编译期模拟时的循环控制流信号（break / continue）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowSignal {
+    Normal,
+    Break,
+    Continue,
+}
+
+/// 运行时代码生成时的循环跳转上下文：记录本层循环里 break/continue 待回填的补丁索引。
+#[derive(Default)]
+struct LoopCtx {
+    break_patches: Vec<usize>,
+    continue_patches: Vec<usize>,
 }
 
 thread_local! {
@@ -2007,6 +2623,10 @@ thread_local! {
     static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 当前正在编译的源文件是否 C++：供 RtExpr 决定无定义外部调用的名字改编。
     static COMPILING_CPP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 编译期模拟的 break/continue 信号。
+    static FLOW_SIGNAL: std::cell::Cell<FlowSignal> = const { std::cell::Cell::new(FlowSignal::Normal) };
+    /// 运行时代码生成的循环跳转栈（内层循环在栈顶）。
+    static LOOP_STACK: std::cell::RefCell<Vec<LoopCtx>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn compiling_cpp() -> bool {
@@ -2219,6 +2839,9 @@ enum Arith {
     Add,
     Sub,
     Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 fn emit_arith(out: &mut Vec<u8>, target: Reg, scratch: Reg, op: Arith) {
@@ -2229,6 +2852,10 @@ fn emit_arith(out: &mut Vec<u8>, target: Reg, scratch: Reg, op: Arith) {
         (Arith::Sub, Reg::Ecx, Reg::Eax) => out.extend_from_slice(&[0x29, 0xC1]),
         (Arith::Mul, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x0F, 0xAF, 0xC1]),
         (Arith::Mul, Reg::Ecx, Reg::Eax) => out.extend_from_slice(&[0x0F, 0xAF, 0xC8]),
+        // 按位运算：eax = eax op ecx
+        (Arith::BitAnd, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x21, 0xC8]),
+        (Arith::BitOr, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x09, 0xC8]),
+        (Arith::BitXor, Reg::Eax, Reg::Ecx) => out.extend_from_slice(&[0x31, 0xC8]),
         _ => unreachable!(),
     }
 }
@@ -2237,6 +2864,52 @@ fn emit_neg(out: &mut Vec<u8>, reg: Reg) {
     match reg {
         Reg::Eax => out.extend_from_slice(&[0xF7, 0xD8]),
         Reg::Ecx => out.extend_from_slice(&[0xF7, 0xD9]),
+    }
+}
+
+/// 按位取反 eax：not eax
+fn emit_bit_not(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xF7, 0xD0]);
+}
+
+/// 把 eax 归一化成布尔 0/1：test eax,eax; setne al; movzx eax,al
+fn emit_bool_normalize(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+    out.extend_from_slice(&[0x0F, 0x95, 0xC0]); // setne al
+    out.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+}
+
+/// 由 CmpOp 生成比较并置 eax 为 0/1：cmp eax,ecx（左-右）+ setcc。
+/// 进入时 eax=左值，ecx=右值。
+fn emit_setcc_cmp(out: &mut Vec<u8>, op: &CmpOp) {
+    out.extend_from_slice(&[0x39, 0xC8]); // cmp eax, ecx (eax - ecx)
+    let cc: [u8; 3] = match op {
+        CmpOp::Lt => [0x0F, 0x9C, 0xC0], // setl al
+        CmpOp::Le => [0x0F, 0x9E, 0xC0], // setle al
+        CmpOp::Eq => [0x0F, 0x94, 0xC0], // sete al
+        CmpOp::Ne => [0x0F, 0x95, 0xC0], // setne al
+        CmpOp::Gt => [0x0F, 0x9F, 0xC0], // setg al
+        CmpOp::Ge => [0x0F, 0x9D, 0xC0], // setge al
+    };
+    out.extend_from_slice(&cc);
+    out.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+}
+
+/// 移位：eax = eax << cl 或 eax >> cl（算术右移 sar）。
+fn emit_shift(out: &mut Vec<u8>, left: bool) {
+    if left {
+        out.extend_from_slice(&[0xD3, 0xE0]); // shl eax, cl
+    } else {
+        out.extend_from_slice(&[0xD3, 0xF8]); // sar eax, cl
+    }
+}
+
+/// 有符号除法/取模：edx:eax = 左值符号扩展，idiv ecx，商在 eax / 余数在 edx。
+fn emit_idiv(out: &mut Vec<u8>, modulo: bool) {
+    out.push(0x99); // cdq: sign-extend eax into edx
+    out.extend_from_slice(&[0xF7, 0xF9]); // idiv ecx
+    if modulo {
+        out.extend_from_slice(&[0x89, 0xD0]); // mov eax, edx
     }
 }
 
@@ -2276,6 +2949,12 @@ impl<'a> RtExpr<'a> {
         } else {
             false
         }
+    }
+
+    /// 判断当前位置是否是双字节运算符 a b（跳过空白），不消费。
+    fn at2(&mut self, a: u8, b: u8) -> bool {
+        self.skip();
+        self.bytes.get(self.pos) == Some(&a) && self.bytes.get(self.pos + 1) == Some(&b)
     }
 
     fn identifier(&mut self) -> Option<String> {
@@ -2413,12 +3092,257 @@ impl<'a> RtExpr<'a> {
     }
 
     fn expr(&mut self) -> Result<(), String> {
-        self.add()
+        self.ternary()
+    }
+
+    /// 运行时三元 cond ? a : b：cond 为 0 时跳到 else 分支，两个分支互斥执行。
+    fn ternary(&mut self) -> Result<(), String> {
+        let base = self.temp_next;
+        self.log_or()?;
+        if !self.eat(b'?') {
+            self.temp_next = base;
+            return Ok(());
+        }
+        emit_bool_normalize(self.out); // cond -> 0/1，据 ZF 判断
+        // cond==0 -> 跳到 else
+        let to_else = self.emit_jump(&[0x0F, 0x84])?; // je rel32
+        self.expr()?; // yes 分支（可递归三元）
+        if !self.eat(b':') {
+            return Err("三元运算符缺少 :".to_string());
+        }
+        let to_end = self.emit_jump(&[0xE9])?; // jmp rel32
+        let else_label = self.out.len();
+        self.patches[to_else].target = PatchTarget::Local(else_label);
+        self.expr()?; // no 分支
+        self.patches[to_end].target = PatchTarget::Local(self.out.len());
+        self.temp_next = base;
+        Ok(())
+    }
+
+    /// 生成一个 rel32 跳转占位，返回 patch 索引（目标稍后设为函数内绝对偏移）。
+    fn emit_jump(&mut self, opcode: &[u8]) -> Result<usize, String> {
+        self.out.extend_from_slice(opcode);
+        let imm = self.out.len();
+        self.out.extend_from_slice(&[0, 0, 0, 0]);
+        let idx = self.patches.len();
+        self.patches.push(Patch {
+            imm_offset: imm,
+            target: PatchTarget::Local(0),
+        });
+        Ok(idx)
+    }
+
+    /// 逻辑或 ||（短路）：仅当确有 || 时才归一化并生成跳转；否则操作数原样留在 eax。
+    fn log_or(&mut self) -> Result<(), String> {
+        let base = self.temp_next;
+        self.log_and()?;
+        if !self.at2(b'|', b'|') {
+            self.temp_next = base;
+            return Ok(());
+        }
+        emit_bool_normalize(self.out); // 左值归一化为 0/1 后才能据 ZF 判断
+        let mut chain: Vec<usize> = Vec::new();
+        while self.at2(b'|', b'|') {
+            self.pos += 2;
+            // 当前项非0 -> 短路，结果为 1
+            chain.push(self.emit_jump(&[0x0F, 0x85])?); // jne rel32
+            self.log_and()?;
+            emit_bool_normalize(self.out); // 右值归一化为 0/1
+        }
+        // 全部为假：eax 已是最后一项的 0/1；跳过 true 块
+        let skip_true = self.emit_jump(&[0xE9])?; // jmp rel32
+        let true_label = self.out.len();
+        mov_imm(self.out, Reg::Eax, 1);
+        for idx in chain {
+            self.patches[idx].target = PatchTarget::Local(true_label);
+        }
+        self.patches[skip_true].target = PatchTarget::Local(self.out.len());
+        self.temp_next = base;
+        Ok(())
+    }
+
+    /// 逻辑与 &&（短路）：仅当确有 && 时才归一化并生成跳转。
+    fn log_and(&mut self) -> Result<(), String> {
+        let base = self.temp_next;
+        self.bit_or()?;
+        if !self.at2(b'&', b'&') {
+            self.temp_next = base;
+            return Ok(());
+        }
+        emit_bool_normalize(self.out);
+        let mut chain: Vec<usize> = Vec::new();
+        while self.at2(b'&', b'&') {
+            self.pos += 2;
+            // 当前项为0 -> 短路，结果为 0
+            chain.push(self.emit_jump(&[0x0F, 0x84])?); // je rel32
+            self.bit_or()?;
+            emit_bool_normalize(self.out);
+        }
+        // 全部为真：eax 已是最后一项的 0/1；跳过 false 块
+        let skip_false = self.emit_jump(&[0xE9])?; // jmp rel32
+        let false_label = self.out.len();
+        mov_imm(self.out, Reg::Eax, 0);
+        for idx in chain {
+            self.patches[idx].target = PatchTarget::Local(false_label);
+        }
+        self.patches[skip_false].target = PatchTarget::Local(self.out.len());
+        self.temp_next = base;
+        Ok(())
+    }
+
+    fn bit_or(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.bit_xor()?;
+        loop {
+            // 双字符 || 由 log_or 处理，这里必须排除，否则会误认成单个 |
+            if self.at2(b'|', b'|') || self.peek() != Some(b'|') {
+                break;
+            }
+            self.pos += 1;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.bit_xor()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]);
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::BitOr);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
+    }
+
+    fn bit_xor(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.bit_and()?;
+        loop {
+            if self.peek() != Some(b'^') {
+                break;
+            }
+            self.pos += 1;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.bit_and()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]);
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::BitXor);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
+    }
+
+    fn bit_and(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.equality()?;
+        loop {
+            if self.at2(b'&', b'&') {
+                break;
+            }
+            if self.peek() != Some(b'&') {
+                break;
+            }
+            self.pos += 1;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.equality()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]);
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::BitAnd);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
+    }
+
+    /// 比较层（== !=）：进入时操作数来自 relational，结果 0/1。
+    fn equality(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.relational()?;
+        loop {
+            let op = if self.at2(b'=', b'=') {
+                Some(CmpOp::Eq)
+            } else if self.at2(b'!', b'=') {
+                Some(CmpOp::Ne)
+            } else {
+                None
+            };
+            let op = match op {
+                Some(op) => op,
+                None => break,
+            };
+            self.pos += 2;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.relational()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_setcc_cmp(self.out, &op);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
+    }
+
+    /// 关系层（< <= > >=）。
+    fn relational(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.shift()?;
+        loop {
+            let op = if self.at2(b'<', b'=') {
+                Some(CmpOp::Le)
+            } else if self.at2(b'>', b'=') {
+                Some(CmpOp::Ge)
+            } else if self.peek() == Some(b'<') {
+                Some(CmpOp::Lt)
+            } else if self.peek() == Some(b'>') {
+                Some(CmpOp::Gt)
+            } else {
+                None
+            };
+            let op = match op {
+                Some(op) => op,
+                None => break,
+            };
+            self.pos += if matches!(op, CmpOp::Le | CmpOp::Ge) { 2 } else { 1 };
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.shift()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_setcc_cmp(self.out, &op);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
+    }
+
+    /// 移位层（<< >>）。计数用 cl，因此左值存槽后把右值移到 ecx。
+    fn shift(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
+        self.add()?;
+        loop {
+            let left = if self.at2(b'<', b'<') {
+                true
+            } else if self.at2(b'>', b'>') {
+                false
+            } else {
+                break;
+            };
+            self.pos += 2;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.add()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax（计数）
+            load_slot(self.out, Reg::Eax, temp)?;
+            emit_shift(self.out, left);
+            self.temp_next = temp;
+        }
+        self.temp_next = temp_base;
+        Ok(())
     }
 
     fn add(&mut self) -> Result<(), String> {
         // 同一层里的顺序运算复用同一个临时槽：左值合成后该槽已失效。
-        // 只有括号/实参造成的递归才需要更深一层的槽，退出时归还。
         let temp_base = self.temp_next;
         self.mul()?;
         loop {
@@ -2429,12 +3353,12 @@ impl<'a> RtExpr<'a> {
             };
             self.pos += 1;
             let temp = self.alloc_temp()?;
-            store_slot(self.out, temp)?; // 保存左值到栈
-            self.mul()?; // 右值留在 eax
-            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax（右值）
-            load_slot(self.out, Reg::Eax, temp)?; // 左值回到 eax
+            store_slot(self.out, temp)?;
+            self.mul()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]);
+            load_slot(self.out, Reg::Eax, temp)?;
             emit_arith(self.out, Reg::Eax, Reg::Ecx, op);
-            self.temp_next = temp; // 归还本轮临时槽
+            self.temp_next = temp;
         }
         self.temp_next = temp_base;
         Ok(())
@@ -2444,20 +3368,23 @@ impl<'a> RtExpr<'a> {
         let temp_base = self.temp_next;
         self.unary()?;
         loop {
-            match self.peek() {
-                Some(b'*') => {
-                    self.pos += 1;
-                    let temp = self.alloc_temp()?;
-                    store_slot(self.out, temp)?;
-                    self.unary()?;
-                    self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
-                    load_slot(self.out, Reg::Eax, temp)?;
-                    emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::Mul);
-                    self.temp_next = temp;
-                }
-                Some(b'/') => return Err("运行时除法暂不支持".to_string()),
-                _ => break,
+            let b = self.peek();
+            if b != Some(b'*') && b != Some(b'/') && b != Some(b'%') {
+                break;
             }
+            self.pos += 1;
+            let temp = self.alloc_temp()?;
+            store_slot(self.out, temp)?;
+            self.unary()?;
+            self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax（右值/除数）
+            load_slot(self.out, Reg::Eax, temp)?; // 左值/被除数回到 eax
+            match b {
+                Some(b'*') => emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::Mul),
+                Some(b'/') => emit_idiv(self.out, false),
+                Some(b'%') => emit_idiv(self.out, true),
+                _ => unreachable!(),
+            }
+            self.temp_next = temp;
         }
         self.temp_next = temp_base;
         Ok(())
@@ -2683,6 +3610,20 @@ impl<'a> RtExpr<'a> {
         if self.eat(b'+') {
             return self.unary();
         }
+        // 逻辑非 !（排除 !=），按位取反 ~。
+        if self.peek() == Some(b'!') && !self.at2(b'!', b'=') {
+            self.pos += 1;
+            self.unary()?;
+            emit_bool_normalize(self.out); // 操作数归一化为 0/1
+            // 逻辑非：0 -> 1，非0 -> 0。用 xor eax,1
+            self.out.extend_from_slice(&[0x35, 0x01, 0x00, 0x00, 0x00]); // xor eax, 1
+            return Ok(());
+        }
+        if self.eat(b'~') {
+            self.unary()?;
+            emit_bit_not(self.out);
+            return Ok(());
+        }
         if self.eat(b'(') {
             self.expr()?;
             if !self.eat(b')') {
@@ -2731,6 +3672,20 @@ impl<'a> RtExpr<'a> {
                 .slots
                 .get(&name)
                 .ok_or_else(|| format!("未定义变量: {name}"))?;
+            // 数组下标读取 a[idx]：idx 在 eax，用 [rsp + rax*4 + offset] 取值。
+            if self.eat(b'[') {
+                self.add()?; // index -> eax（rax 低位，高位已被 32 位指令清零）
+                if !self.eat(b']') {
+                    return Err("数组下标缺少 ]".to_string());
+                }
+                if offset > 0x7F {
+                    return Err("数组基址偏移过大".to_string());
+                }
+                // mov eax, [rsp + rax*4 + offset]
+                // ModRM 44 = mod01 reg=eax rm=SIB；SIB 84 = scale4 index=rax(000) base=rsp(100)
+                self.out.extend_from_slice(&[0x8B, 0x44, 0x84, offset]);
+                return Ok(());
+            }
             return load_slot(self.out, Reg::Eax, offset);
         }
         let value = self.number()?;
@@ -2802,6 +3757,28 @@ fn gen_stmts(
                 values.insert(name.clone(), 0);
             }
             Stmt::Assign { name, expr } => {
+                // 数组下标写 a[idx] = expr（idx 常量）
+                if name.ends_with(']') && name.contains('[') {
+                    let lb = name.find('[').unwrap();
+                    let arr = name[..lb].trim();
+                    let idx_text = &name[lb + 1..name.len() - 1];
+                    let base = *slots
+                        .get(arr)
+                        .ok_or_else(|| format!("未定义数组: {arr}"))?;
+                    let index = eval_with_vars(idx_text, values, funcs)?;
+                    if index < 0 {
+                        return Err("数组下标不能为负".to_string());
+                    }
+                    let disp = base + (index as u8) * 4;
+                    if disp > 0x7F {
+                        return Err("数组下标越界（栈偏移过大）".to_string());
+                    }
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                    store_slot(out, disp)?; // mov [rsp+disp], eax
+                    let value = eval_with_vars(expr, values, funcs)?;
+                    values.insert(name.clone(), value);
+                    continue;
+                }
                 if let Some((obj, field)) = parse_member_ref(name) {
                     // 先算值到 eax，再取字段地址到 rcx（不破坏 eax），最后写回。
                     emit_runtime_expr(expr, slots, funcs, out, patches)?;
@@ -2824,6 +3801,30 @@ fn gen_stmts(
             Stmt::Return(expr) => {
                 emit_runtime_expr(expr, slots, funcs, out, patches)?;
                 emit_epilogue(out);
+            }
+            Stmt::Break | Stmt::Continue => {
+                // 生成一条 jmp rel32 占位，稍后由最近的循环回填目标。
+                out.push(0xE9);
+                let imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: imm,
+                    target: PatchTarget::Local(0),
+                });
+                let is_break = matches!(stmt, Stmt::Break);
+                LOOP_STACK.with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    if let Some(ctx) = stack.last_mut() {
+                        if is_break {
+                            ctx.break_patches.push(idx);
+                        } else {
+                            ctx.continue_patches.push(idx);
+                        }
+                    }
+                });
+                // 不在任何循环里：jmp 目标保持 0，等同跳到函数开头（视为 misuse）；
+                // 由 parse 层之外的语义检查兜底，这里不额外报错以保持简单。
             }
             Stmt::If {
                 lhs,
@@ -2885,6 +3886,7 @@ fn gen_stmts(
                 rhs,
                 body,
             } => {
+                LOOP_STACK.with(|s| s.borrow_mut().push(LoopCtx::default()));
                 let loop_start = out.len();
                 emit_runtime_expr(lhs, slots, funcs, out, patches)?;
                 out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
@@ -2911,7 +3913,60 @@ fn gen_stmts(
                     target: PatchTarget::Local(loop_start),
                 });
 
-                patches[cond_idx].target = PatchTarget::Local(out.len());
+                let loop_end = out.len();
+                patches[cond_idx].target = PatchTarget::Local(loop_end);
+                let ctx = LOOP_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
+                for idx in ctx.break_patches {
+                    patches[idx].target = PatchTarget::Local(loop_end);
+                }
+                for idx in ctx.continue_patches {
+                    patches[idx].target = PatchTarget::Local(loop_start);
+                }
+            }
+            Stmt::DoWhile {
+                lhs,
+                op,
+                rhs,
+                body,
+            } => {
+                LOOP_STACK.with(|s| s.borrow_mut().push(LoopCtx::default()));
+                let body_start = out.len();
+                let mut body_values = values.clone();
+                gen_stmts(body, &mut body_values, slots, funcs, out, patches)?;
+
+                // continue 跳到条件判断处；条件为假时退出
+                let cond_label = out.len();
+                emit_runtime_expr(lhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
+                emit_runtime_expr(rhs, slots, funcs, out, patches)?;
+                out.extend_from_slice(&[0x39, 0xC1]); // cmp ecx, eax
+                // 条件为真时回跳 body_start：用 inverted jcc 跳到结束
+                out.extend_from_slice(&inverted_jcc_opcode(op));
+                let cond_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let cond_idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: cond_imm,
+                    target: PatchTarget::Local(0),
+                });
+
+                out.push(0xE9); // jmp body_start
+                let back_imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                patches.push(Patch {
+                    imm_offset: back_imm,
+                    target: PatchTarget::Local(body_start),
+                });
+
+                let loop_end = out.len();
+                patches[cond_idx].target = PatchTarget::Local(loop_end);
+                let ctx = LOOP_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
+                for idx in ctx.break_patches {
+                    patches[idx].target = PatchTarget::Local(loop_end);
+                }
+                for idx in ctx.continue_patches {
+                    patches[idx].target = PatchTarget::Local(cond_label);
+                }
             }
             Stmt::For {
                 init,
@@ -2921,6 +3976,7 @@ fn gen_stmts(
                 step,
                 body,
             } => {
+                LOOP_STACK.with(|s| s.borrow_mut().push(LoopCtx::default()));
                 if let Some(init_stmt) = init {
                     gen_stmts(
                         std::slice::from_ref(init_stmt.as_ref()),
@@ -2950,6 +4006,8 @@ fn gen_stmts(
                 let mut body_values = values.clone();
                 gen_stmts(body, &mut body_values, slots, funcs, out, patches)?;
 
+                // continue 跳到 step 处；step 可能为空，此时 step_label 即回跳点。
+                let step_label = out.len();
                 if let Some(step_text) = step {
                     let step_stmt = parse_inline_stmt(step_text)?;
                     gen_stmts(
@@ -2970,7 +4028,114 @@ fn gen_stmts(
                     target: PatchTarget::Local(loop_start),
                 });
 
-                patches[cond_idx].target = PatchTarget::Local(out.len());
+                let loop_end = out.len();
+                patches[cond_idx].target = PatchTarget::Local(loop_end);
+                let ctx = LOOP_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
+                for idx in ctx.break_patches {
+                    patches[idx].target = PatchTarget::Local(loop_end);
+                }
+                for idx in ctx.continue_patches {
+                    patches[idx].target = PatchTarget::Local(step_label);
+                }
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                LOOP_STACK.with(|s| s.borrow_mut().push(LoopCtx::default()));
+                const KEY_SLOT: u8 = 0x78;
+                // 计算 switch 表达式并存槽
+                emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                store_slot(out, KEY_SLOT)?;
+
+                // 为每个 case 生成一个 je rel32 跳到其 body
+                let mut case_jumps: Vec<usize> = Vec::new();
+                for (val, _) in cases.iter() {
+                    load_slot(out, Reg::Eax, KEY_SLOT)?; // eax = key
+                    mov_imm(out, Reg::Ecx, *val); // ecx = case 常量
+                    out.extend_from_slice(&[0x39, 0xC8]); // cmp eax, ecx
+                    out.extend_from_slice(&[0x0F, 0x84]); // je rel32
+                    let imm = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    let idx = patches.len();
+                    patches.push(Patch {
+                        imm_offset: imm,
+                        target: PatchTarget::Local(0),
+                    });
+                    case_jumps.push(idx);
+                }
+
+                // 无匹配：始终生成一条跳走，避免落入第一个 case body。
+                // 有 default 时目标稍后设为 default 入口，否则设为 switch_end。
+                out.push(0xE9); // jmp rel32
+                let imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let no_match_idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: imm,
+                    target: PatchTarget::Local(0),
+                });
+
+                // 生成各 case body，记录入口地址并回填 je；末尾统一 jmp end（隐式 break）
+                let mut body_end_jumps: Vec<usize> = Vec::new();
+                for (idx, (_, body)) in cases.iter().enumerate() {
+                    let entry = out.len();
+                    patches[case_jumps[idx]].target = PatchTarget::Local(entry);
+                    let mut body_values = values.clone();
+                    gen_stmts(body, &mut body_values, slots, funcs, out, patches)?;
+                    out.push(0xE9); // jmp end
+                    let imm = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    let jidx = patches.len();
+                    patches.push(Patch {
+                        imm_offset: imm,
+                        target: PatchTarget::Local(0),
+                    });
+                    body_end_jumps.push(jidx);
+                }
+
+                // default body
+                if let Some(def) = default {
+                    patches[no_match_idx].target = PatchTarget::Local(out.len());
+                    let mut body_values = values.clone();
+                    gen_stmts(def, &mut body_values, slots, funcs, out, patches)?;
+                    out.push(0xE9); // jmp end
+                    let imm = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    let jidx = patches.len();
+                    patches.push(Patch {
+                        imm_offset: imm,
+                        target: PatchTarget::Local(0),
+                    });
+                    body_end_jumps.push(jidx);
+                }
+
+                let switch_end = out.len();
+                if default.is_none() {
+                    patches[no_match_idx].target = PatchTarget::Local(switch_end);
+                }
+                for idx in body_end_jumps {
+                    patches[idx].target = PatchTarget::Local(switch_end);
+                }
+                let ctx = LOOP_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
+                for idx in ctx.break_patches {
+                    patches[idx].target = PatchTarget::Local(switch_end);
+                }
+                // switch 内的 continue 没有意义（不是循环），若出现则忽略目标。
+            }
+            Stmt::ArrayDecl { name, size } => {
+                let base = *slots
+                    .get(name)
+                    .ok_or_else(|| format!("未定义数组: {name}"))?;
+                // 栈上数组元素清零
+                for i in 0..*size {
+                    mov_imm(out, Reg::Eax, 0);
+                    store_slot(out, base + (i as u8) * 4)?;
+                }
+                for i in 0..*size {
+                    values.insert(format!("{name}[{i}]"), 0);
+                }
             }
             Stmt::Block(inner) => {
                 gen_stmts(inner, values, slots, funcs, out, patches)?;
@@ -3650,6 +4815,50 @@ mod tests {
         assert_eq!(eval_expr(" 1 + 2 * 3 ").unwrap(), 7);
         assert_eq!(eval_expr("-(4 + 6) / 2").unwrap(), -5);
         assert_eq!(eval_expr("0x2a").unwrap(), 42);
+    }
+
+    #[test]
+    fn evaluates_new_operators_at_compile_time() {
+        // 取模、按位、移位、比较、逻辑、一元非/取反
+        assert_eq!(eval_expr("17 % 5").unwrap(), 2);
+        assert_eq!(eval_expr("6 & 3").unwrap(), 2);
+        assert_eq!(eval_expr("5 | 2").unwrap(), 7);
+        assert_eq!(eval_expr("6 ^ 3").unwrap(), 5);
+        assert_eq!(eval_expr("~0").unwrap(), -1);
+        assert_eq!(eval_expr("1 << 4").unwrap(), 16);
+        assert_eq!(eval_expr("32 >> 2").unwrap(), 8);
+        assert_eq!(eval_expr("!0").unwrap(), 1);
+        assert_eq!(eval_expr("!7").unwrap(), 0);
+        assert_eq!(eval_expr("3 < 5").unwrap(), 1);
+        assert_eq!(eval_expr("5 >= 5").unwrap(), 1);
+        assert_eq!(eval_expr("4 != 4").unwrap(), 0);
+        assert_eq!(eval_expr("1 && 0").unwrap(), 0);
+        assert_eq!(eval_expr("0 || 9").unwrap(), 1);
+        assert_eq!(eval_expr("1 + 2 * 3 & 7").unwrap(), 7 & 7);
+    }
+
+    #[test]
+    fn runtime_codegen_handles_full_operator_set() {
+        // 运行时代码生成必须能编译每条新语法（不崩溃、无非法组合）。
+        let cases = [
+            "return 17 % 5;",
+            "return 6 & 3;",
+            "return 5 | 2 ^ 1;",
+            "return 1 << 4 >> 1;",
+            "return ~3;",
+            "return !x;",
+            "return a < b && c >= d;",
+            "return x || y && z;",
+            "return (a + b) * c % 7;",
+        ];
+        for body in cases {
+            let src = format!("int f(int a,int b,int c,int d){{int x;int y;int z;{body}}}");
+            let src = strip_comments(&src);
+            let funcs = func_map(&src);
+            let obj = compile_object(&src, &funcs, false)
+                .unwrap_or_else(|e| panic!("编译失败 [{body}]: {e}"));
+            assert!(!obj.text.is_empty(), "无代码生成 [{body}]");
+        }
     }
 
     #[test]
