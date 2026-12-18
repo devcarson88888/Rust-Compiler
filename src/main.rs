@@ -143,9 +143,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ext != "c" && ext != "obj" {
+            if ext != "c" && ext != "cpp" && ext != "obj" {
                 return Err(format!(
-                    "RCL 仅支持 C 源文件 (.c) 或 COFF 目标文件 (.obj)，不支持: {original}"
+                    "RCL 仅支持 C/C++ 源文件 (.c/.cpp) 或 COFF 目标文件 (.obj)，不支持: {original}"
                 ));
             }
             parsed.sources.push(original.clone());
@@ -186,6 +186,7 @@ fn print_help() {
     println!("  rcl main.c util.c /Feapp.exe      多文件编译并链接");
     println!("  rcl /c util.c                     生成 util.obj");
     println!("  rcl main.obj util.obj /Feapp.exe  直接链接目标文件");
+    println!("  rcl demo.cpp -Fedemo.exe          编译 C++ 子集源文件");
     println!();
     println!("说明: 完全自构建编译器/链接器，不依赖 clang 或任何外部工具。");
     println!("      源码先编译为标准 AMD64 COFF .obj，再由内置链接器合成 x64 PE。");
@@ -194,7 +195,9 @@ fn print_help() {
     println!("      库函数由头文件声明驱动：#include <stdio.h> 提供 puts/printf/strlen/scanf；");
     println!("      函数原型来自 rcl.exe 同级 include/ 或 /I 目录，导入表指向 msvcrt.dll；");
     println!("      printf 支持 %d 与 %s（最多 3 个实参），scanf(\"%d\", &变量) 读整数。");
-    println!("      不链接 iostream 等 C++ 标准库。");
+    println!("C++ 子集 (.cpp): bool/true/false、函数重载（按参数个数）、");
+    println!("      class/struct 静态成员函数与 Class::method() 调用，MSVC 风格名字改编。");
+    println!("      暂不支持对象实例字段/this、继承、模板、异常与 iostream 标准库。");
 }
 
 fn option_value(parsed: &ParsedArgs, prefix: &str) -> Option<String> {
@@ -666,6 +669,38 @@ struct FunctionDef {
     name: String,
     params: Vec<String>,
     body: Vec<Stmt>,
+    /// 写入 COFF 符号表的链接名。C 源文件等于 name；C++ 源文件为改编名；main 恒为 "main"。
+    link_name: String,
+}
+
+/// 函数表：同名函数可有多个重载（按参数个数区分）。
+type FuncTable = HashMap<String, Vec<FunctionDef>>;
+
+/// 按实参个数解析重载；找不到该名字时返回 None（由调用方回退为裸符号，交给链接器）。
+fn resolve_func<'a>(funcs: &'a FuncTable, name: &str, argc: usize) -> Option<&'a FunctionDef> {
+    funcs
+        .get(name)
+        .and_then(|list| list.iter().find(|f| f.params.len() == argc))
+}
+
+/// MSVC x64 风格名字改编（简化：所有整数类型编码为 H）。
+/// `Math::add` 编为 `?add@Math@@YAHHH@Z`；全局 `add` 编为 `?add@@YAHHH@Z`。
+/// main 不改编，保证 CRT0 能定位入口；非 C++ 源文件也不改编。
+fn mangle_name(name: &str, param_count: usize, is_cpp: bool) -> String {
+    if !is_cpp || name == "main" {
+        return name.to_string();
+    }
+    let (plain, scope) = match name.rsplit_once("::") {
+        Some((class, method)) => (method.to_string(), format!("@{class}")),
+        None => (name.to_string(), String::new()),
+    };
+    // MSVC: @@YA + 返回类型 H + 各参数类型 H...；无参用 XZ，有参用 H...@Z。
+    let params = if param_count == 0 {
+        "XZ".to_string()
+    } else {
+        format!("{}@Z", "H".repeat(param_count))
+    };
+    format!("?{plain}{scope}@@YAH{params}")
 }
 
 fn parse_ident(bytes: &[u8], pos: &mut usize) -> Option<String> {
@@ -693,6 +728,27 @@ fn skip_unknown_top(bytes: &[u8], pos: &mut usize, start: usize) {
     }
 }
 
+/// 去掉形参类型前缀，支持 int / bool / void / const / 引用等 C++ 子集写法。
+fn param_name(part: &str) -> &str {
+    let mut rest = part.trim();
+    // 去掉 & / *（引用或指针标记，子集里按值处理）
+    while rest.ends_with('&') || rest.ends_with('*') {
+        rest = rest[..rest.len() - 1].trim_end();
+    }
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    if words.len() >= 2 {
+        // 形如 "int a" / "const int a" / "bool flag"
+        words.pop().unwrap_or("")
+    } else {
+        // 单独一个标识符：可能是 "int"（无名形参）或 "a"
+        if matches!(words.first(), Some(&"int" | &"bool" | &"void" | &"const")) {
+            ""
+        } else {
+            words.first().copied().unwrap_or("")
+        }
+    }
+}
+
 fn parse_params(text: &str) -> Result<Vec<String>, String> {
     let text = text.trim();
     if text.is_empty() || text == "void" {
@@ -700,13 +756,9 @@ fn parse_params(text: &str) -> Result<Vec<String>, String> {
     }
     let mut params = Vec::new();
     for part in text.split(',') {
-        let part = part.trim();
-        let name = match part.strip_prefix("int ") {
-            Some(rest) => rest.trim(),
-            None => part,
-        };
+        let name = param_name(part);
         if !is_ident_name(name) {
-            return Err(format!("无效的参数名: {name}"));
+            return Err(format!("无效的参数名: {}", part.trim()));
         }
         params.push(name.to_string());
     }
@@ -716,8 +768,22 @@ fn parse_params(text: &str) -> Result<Vec<String>, String> {
     Ok(params)
 }
 
-/// 解析整个源文件的顶层函数定义。返回类型只接受 int / void，其余按未知内容跳过。
+fn is_return_type(t: &str) -> bool {
+    matches!(t, "int" | "void" | "bool")
+}
+
+/// 解析整个源文件的顶层函数定义。支持 C++ 的 class 块（其中的成员函数作为普通函数解析，
+/// 名称前缀为 `Class::`）、bool 返回类型、作用域名。返回类型之外的顶层内容按未知内容跳过。
+/// is_cpp=true 时函数名走 MSVC 名字改编；false 时保持原名（C 源文件，兼容既有 .obj）。
 fn parse_functions(src: &str) -> Result<Vec<FunctionDef>, String> {
+    parse_functions_impl(src, false)
+}
+
+fn parse_functions_cpp(src: &str) -> Result<Vec<FunctionDef>, String> {
+    parse_functions_impl(src, true)
+}
+
+fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, String> {
     let bytes = src.as_bytes();
     let mut funcs = Vec::new();
     let mut pos = 0usize;
@@ -734,18 +800,31 @@ fn parse_functions(src: &str) -> Result<Vec<FunctionDef>, String> {
                 continue;
             }
         };
-        if ret_type != "int" && ret_type != "void" {
+        // class / struct 块：提取其中 `类型 名字(...) { ... }` 形式的成员函数。
+        if ret_type == "class" || ret_type == "struct" {
+            pos = parse_class_block(bytes, pos, &mut funcs, is_cpp)?;
+            continue;
+        }
+        if !is_return_type(&ret_type) {
             skip_unknown_top(bytes, &mut pos, start);
             continue;
         }
         skip_ws(bytes, &mut pos);
-        let name = match parse_ident(bytes, &mut pos) {
+        // 支持 Class::method 形式的作用域名。
+        let mut name = match parse_ident(bytes, &mut pos) {
             Some(n) => n,
             None => {
                 skip_unknown_top(bytes, &mut pos, start);
                 continue;
             }
         };
+        while bytes.get(pos) == Some(&b':') && bytes.get(pos + 1) == Some(&b':') {
+            pos += 2;
+            let part = parse_ident(bytes, &mut pos)
+                .ok_or_else(|| format!("作用域名 {name}:: 后缺少标识符"))?;
+            name.push_str("::");
+            name.push_str(&part);
+        }
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) != Some(&b'(') {
             skip_unknown_top(bytes, &mut pos, start);
@@ -757,34 +836,119 @@ fn parse_functions(src: &str) -> Result<Vec<FunctionDef>, String> {
         pos = close + 1;
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) != Some(&b'{') {
-            return Err(format!("函数 {name} 缺少 {{"));
+            // 只有声明没有函数体（如头文件原型）：跳过。
+            skip_unknown_top(bytes, &mut pos, start);
+            continue;
         }
         let body_close = find_close(bytes, pos, b'{', b'}')?;
         let body_bytes = &bytes[pos + 1..body_close];
         let mut body_pos = 0usize;
         let body = parse_stmts(body_bytes, &mut body_pos)?;
         pos = body_close + 1;
+        let link_name = mangle_name(&name, params.len(), is_cpp);
         funcs.push(FunctionDef {
             name,
             params,
             body,
+            link_name,
         });
     }
     Ok(funcs)
+}
+
+/// 解析 class/struct 块：跳过访问说明符、字段与构造/析构声明，提取成员函数体。
+/// `pos` 指向类名之后的字节（在 `{` 之前或就是 `{`）。返回块结束后的位置。
+fn parse_class_block(
+    bytes: &[u8],
+    mut pos: usize,
+    funcs: &mut Vec<FunctionDef>,
+    is_cpp: bool,
+) -> Result<usize, String> {
+    skip_ws(bytes, &mut pos);
+    let _class_name = parse_ident(bytes, &mut pos).unwrap_or_default();
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err("class/struct 缺少 {".to_string());
+    }
+    let close = find_close(bytes, pos, b'{', b'}')?;
+    let inner = &bytes[pos + 1..close];
+    let mut ip = 0usize;
+    loop {
+        skip_ws(inner, &mut ip);
+        if ip >= inner.len() {
+            break;
+        }
+        let start = ip;
+        let tok = match parse_ident(inner, &mut ip) {
+            Some(t) => t,
+            None => {
+                ip = start + 1;
+                continue;
+            }
+        };
+        // 访问说明符 public: / private: / protected:
+        if matches!(tok.as_str(), "public" | "private" | "protected") {
+            skip_ws(inner, &mut ip);
+            if inner.get(ip) == Some(&b':') {
+                ip += 1;
+            }
+            continue;
+        }
+        if tok == "class" || tok == "struct" {
+            ip = parse_class_block(inner, ip, funcs, is_cpp)?;
+            continue;
+        }
+        if !is_return_type(&tok) {
+            skip_unknown_top(inner, &mut ip, start);
+            continue;
+        }
+        skip_ws(inner, &mut ip);
+        let method = match parse_ident(inner, &mut ip) {
+            Some(n) => n,
+            None => {
+                skip_unknown_top(inner, &mut ip, start);
+                continue;
+            }
+        };
+        skip_ws(inner, &mut ip);
+        if inner.get(ip) != Some(&b'(') {
+            // 字段声明或构造声明：跳过。
+            skip_unknown_top(inner, &mut ip, start);
+            continue;
+        }
+        let pclose = find_close(inner, ip, b'(', b')')?;
+        let ptext = std::str::from_utf8(&inner[ip + 1..pclose]).map_err(|e| e.to_string())?;
+        let params = parse_params(ptext)?;
+        ip = pclose + 1;
+        skip_ws(inner, &mut ip);
+        if inner.get(ip) != Some(&b'{') {
+            skip_unknown_top(inner, &mut ip, start);
+            continue;
+        }
+        let bclose = find_close(inner, ip, b'{', b'}')?;
+        let mut bp = 0usize;
+        let body = parse_stmts(&inner[ip + 1..bclose], &mut bp)?;
+        ip = bclose + 1;
+        // 成员函数按静态方式编译（无 this），名字前缀类名。
+        let name = format!("{_class_name}::{method}");
+        let link_name = mangle_name(&name, params.len(), is_cpp);
+        funcs.push(FunctionDef { name, params, body, link_name });
+    }
+    Ok(close + 1)
 }
 
 struct ExprParser<'a> {
     src: &'a [u8],
     pos: usize,
     vars: &'a HashMap<String, i32>,
-    funcs: &'a HashMap<String, FunctionDef>,
+    funcs: &'a FuncTable,
 }
 
 impl<'a> ExprParser<'a> {
     fn new(
         text: &'a str,
         vars: &'a HashMap<String, i32>,
-        funcs: &'a HashMap<String, FunctionDef>,
+        funcs: &'a FuncTable,
     ) -> Self {
         Self {
             src: text.as_bytes(),
@@ -831,6 +995,23 @@ impl<'a> ExprParser<'a> {
         } else {
             None
         }
+    }
+
+    /// 读取可能带 `Class::` 作用域链的标识符（如 Math::add）。
+    fn qualified_ident(&mut self) -> Option<String> {
+        let mut name = self.identifier()?;
+        loop {
+            self.skip();
+            if self.src.get(self.pos) == Some(&b':') && self.src.get(self.pos + 1) == Some(&b':') {
+                self.pos += 2;
+                let part = self.identifier()?;
+                name.push_str("::");
+                name.push_str(&part);
+            } else {
+                break;
+            }
+        }
+        Some(name)
     }
 
     fn parse(&mut self) -> Result<i32, String> {
@@ -903,7 +1084,14 @@ impl<'a> ExprParser<'a> {
             }
             return Ok(value);
         }
-        if let Some(name) = self.identifier() {
+        if let Some(name) = self.qualified_ident() {
+            // C++ bool 字面量。
+            if name == "true" {
+                return Ok(1);
+            }
+            if name == "false" {
+                return Ok(0);
+            }
             // 库函数由头文件声明驱动；不再把 scanf 等当成解析器关键字。
             match declared_libc(&name) {
                 Some(LibcKind::Length) => {
@@ -1063,7 +1251,7 @@ fn eval_expr(text: &str) -> Result<i32, String> {
 fn eval_with_vars(
     text: &str,
     vars: &HashMap<String, i32>,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
 ) -> Result<i32, String> {
     ExprParser::new(text, vars, funcs).parse()
 }
@@ -1393,9 +1581,17 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         return Ok(Stmt::Return(expr));
     }
 
-    if starts_with_keyword(bytes, *pos, b"int") {
-        *pos += 3;
-        let end = find_unquoted_byte(bytes, *pos, b';').ok_or("int 声明缺少 ;")?;
+    // int / bool 局部变量声明（bool 按 int 处理，字面量 true=1 / false=0）。
+    let decl_kw_len = if starts_with_keyword(bytes, *pos, b"int") {
+        Some(3)
+    } else if starts_with_keyword(bytes, *pos, b"bool") {
+        Some(4)
+    } else {
+        None
+    };
+    if let Some(kw_len) = decl_kw_len {
+        *pos += kw_len;
+        let end = find_unquoted_byte(bytes, *pos, b';').ok_or("变量声明缺少 ;")?;
         let decl = std::str::from_utf8(&bytes[*pos..end])
             .map_err(|e| e.to_string())?
             .trim();
@@ -1482,7 +1678,7 @@ fn eval_condition(
     op: &CmpOp,
     rhs: &str,
     values: &HashMap<String, i32>,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
 ) -> Result<bool, String> {
     let a = eval_with_vars(lhs, values, funcs)?;
     let b = eval_with_vars(rhs, values, funcs)?;
@@ -1499,7 +1695,7 @@ fn eval_condition(
 fn simulate(
     stmts: &[Stmt],
     values: &mut HashMap<String, i32>,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
 ) -> Result<Option<i32>, String> {
     for stmt in stmts {
         match stmt {
@@ -1595,6 +1791,12 @@ fn simulate(
 thread_local! {
     /// 编译期模拟函数调用的当前嵌套深度，用来拦截递归。
     static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 当前正在编译的源文件是否 C++：供 RtExpr 决定无定义外部调用的名字改编。
+    static COMPILING_CPP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn compiling_cpp() -> bool {
+    COMPILING_CPP.with(|c| c.get())
 }
 
 /// 编译期函数调用深度守卫：离开作用域时自动减一。
@@ -1626,23 +1828,16 @@ impl Drop for CallDepthGuard {
 fn call_function(
     name: &str,
     args: &[i32],
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
     _depth: usize,
 ) -> Result<i32, String> {
     let _guard = CallDepthGuard::enter()?;
-    let Some(func) = funcs.get(name) else {
-        // 外部函数（定义在别的 .obj 里）：编译期没有函数体可模拟。
-        // 返回 0 作为兜底值；真正的调用由运行时 call + 链接期重定位完成，
-        // 符号是否真的存在由链接器检查（"未解析的外部符号"）。
+    let Some(func) = resolve_func(funcs, name, args.len()) else {
+        // 外部函数（定义在别的 .obj 里）或实参个数与任何重载都不匹配：
+        // 编译期没有函数体可模拟。返回 0 兜底；真正的调用由运行时 call + 链接期
+        // 重定位完成，符号是否存在由链接器检查（"未解析的外部符号"）。
         return Ok(0);
     };
-    if args.len() != func.params.len() {
-        return Err(format!(
-            "函数 {name} 需要 {} 个参数，实际传入 {} 个",
-            func.params.len(),
-            args.len()
-        ));
-    }
     let mut local_values: HashMap<String, i32> = HashMap::new();
     for (param, value) in func.params.iter().zip(args.iter()) {
         local_values.insert(param.clone(), *value);
@@ -1778,11 +1973,13 @@ struct RtExpr<'a> {
     bytes: &'a [u8],
     pos: usize,
     slots: &'a HashMap<String, u8>,
-    funcs: &'a HashMap<String, FunctionDef>,
+    funcs: &'a FuncTable,
     patches: &'a mut Vec<Patch>,
     out: &'a mut Vec<u8>,
     temp_next: u8,
     arg_stage_next: u8,
+    /// 当前编译单元是否 C++：无定义的外部调用据此决定是否做名字改编。
+    is_cpp: bool,
 }
 
 impl<'a> RtExpr<'a> {
@@ -1823,6 +2020,23 @@ impl<'a> RtExpr<'a> {
         } else {
             None
         }
+    }
+
+    /// 读取可能带 `Class::` 作用域链的标识符（如 Math::twice）。
+    fn qualified_ident(&mut self) -> Option<String> {
+        let mut name = self.identifier()?;
+        loop {
+            self.skip();
+            if self.bytes.get(self.pos) == Some(&b':') && self.bytes.get(self.pos + 1) == Some(&b':') {
+                self.pos += 2;
+                let part = self.identifier()?;
+                name.push_str("::");
+                name.push_str(&part);
+            } else {
+                break;
+            }
+        }
+        Some(name)
     }
 
     fn number(&mut self) -> Result<i32, String> {
@@ -1980,7 +2194,6 @@ impl<'a> RtExpr<'a> {
             _ => {}
         }
 
-        let known_param_count = self.funcs.get(name).map(|f| f.params.len());
         if !self.eat(b'(') {
             return Err("函数调用缺少 (".to_string());
         }
@@ -2000,29 +2213,33 @@ impl<'a> RtExpr<'a> {
                 return Err("函数实参后缺少 , 或 )".to_string());
             }
         }
-        if let Some(expected) = known_param_count {
-            if stages.len() != expected {
-                return Err(format!(
-                    "函数 {name} 需要 {expected} 个参数，实际传入 {} 个",
-                    stages.len()
-                ));
-            }
-        }
         if stages.len() > 4 {
             return Err(format!(
                 "函数 {name} 的实参超过 4 个，Microsoft x64 ABI 最多支持 4 个寄存器参数"
             ));
         }
+        // 按实参个数解析重载，取定义的链接名（C++ 为改编名）；
+        // 若当前函数表没有定义（外部 obj 符号）：C++ 单元按 MSVC 规则改编该名字，
+        // C 单元保持裸名交给链接器。这样跨 .cpp 的 class 方法/函数能正确链接。
+        let link_name = resolve_func(self.funcs, name, stages.len())
+            .map(|f| f.link_name.clone())
+            .unwrap_or_else(|| {
+                if self.is_cpp {
+                    mangle_name(name, stages.len(), true)
+                } else {
+                    name.to_string()
+                }
+            });
         for (i, stage) in stages.iter().enumerate() {
             load_param_reg(self.out, i, *stage)?;
         }
-        // call rel32：目标在链接（patch）阶段按函数名回填。
+        // call rel32：目标在链接（patch）阶段按函数链接名回填。
         self.out.push(0xE8);
         let imm = self.out.len();
         self.out.extend_from_slice(&[0, 0, 0, 0]);
         self.patches.push(Patch {
             imm_offset: imm,
-            target: PatchTarget::Function(name.to_string()),
+            target: PatchTarget::Function(link_name),
         });
         // 返回值按 ABI 在 eax，已经是约定的结果寄存器。
         Ok(())
@@ -2140,7 +2357,15 @@ impl<'a> RtExpr<'a> {
             }
             return Ok(());
         }
-        if let Some(name) = self.identifier() {
+        if let Some(name) = self.qualified_ident() {
+            if name == "true" {
+                mov_imm(self.out, Reg::Eax, 1);
+                return Ok(());
+            }
+            if name == "false" {
+                mov_imm(self.out, Reg::Eax, 0);
+                return Ok(());
+            }
             if self.peek() == Some(b'(') {
                 return self.function_call(&name);
             }
@@ -2159,7 +2384,7 @@ impl<'a> RtExpr<'a> {
 fn emit_runtime_expr(
     text: &str,
     slots: &HashMap<String, u8>,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
     out: &mut Vec<u8>,
     patches: &mut Vec<Patch>,
 ) -> Result<(), String> {
@@ -2172,6 +2397,7 @@ fn emit_runtime_expr(
         out,
         temp_next: EXPR_TEMP_BASE,
         arg_stage_next: ARG_TEMP_BASE,
+        is_cpp: compiling_cpp(),
     };
     parser.expr()?;
     parser.skip();
@@ -2185,7 +2411,7 @@ fn gen_stmts(
     stmts: &[Stmt],
     values: &mut HashMap<String, i32>,
     slots: &HashMap<String, u8>,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
     out: &mut Vec<u8>,
     patches: &mut Vec<Patch>,
 ) -> Result<(), String> {
@@ -2396,7 +2622,7 @@ fn apply_patches(code: &mut [u8], patches: &[Patch], func_offsets: &HashMap<Stri
 /// 返回模拟执行得到的返回值（用于日志与兜底出口）。
 fn compile_function(
     func: &FunctionDef,
-    funcs: &HashMap<String, FunctionDef>,
+    funcs: &FuncTable,
     out: &mut Vec<u8>,
     global_patches: &mut Vec<Patch>,
 ) -> Result<i32, String> {
@@ -2437,8 +2663,13 @@ fn compile_function(
 /// - 跨函数调用（Function patch）：目标地址未知，生成 REL32 重定位记录，
 ///   若目标不在本文件定义，则登记为「未定义外部」符号（section=0），交给链接器解析。
 /// global_funcs 汇总所有源文件的函数，用于编译期模拟求返回值；跨文件可见性由链接器保证。
-fn compile_object(source: &str, global_funcs: &HashMap<String, FunctionDef>) -> Result<CoffObject, String> {
-    let func_list = parse_functions(source)?;
+fn compile_object(source: &str, global_funcs: &FuncTable, is_cpp: bool) -> Result<CoffObject, String> {
+    COMPILING_CPP.with(|c| c.set(is_cpp));
+    let func_list = if is_cpp {
+        parse_functions_cpp(source)?
+    } else {
+        parse_functions(source)?
+    };
     if func_list.is_empty() {
         return Err("源码里没有函数定义".to_string());
     }
@@ -2449,7 +2680,7 @@ fn compile_object(source: &str, global_funcs: &HashMap<String, FunctionDef>) -> 
     for func in &func_list {
         let offset = obj.text.len();
         obj.symbols.push(ObjSymbol {
-            name: func.name.clone(),
+            name: func.link_name.clone(),
             value: offset,
             section: 1,
             external: true,
@@ -2532,9 +2763,10 @@ fn compile_body_for_test(body: &str, out: &mut Vec<u8>) -> Result<i32, String> {
         name: "main".to_string(),
         params: Vec::new(),
         body: parse_stmts(body.as_bytes(), &mut 0usize)?,
+        link_name: "main".to_string(),
     };
-    let mut funcs = HashMap::new();
-    funcs.insert("main".to_string(), main_func.clone());
+    let mut funcs: FuncTable = HashMap::new();
+    funcs.insert("main".to_string(), vec![main_func.clone()]);
     let mut patches = Vec::new();
     let value = compile_function(&main_func, &funcs, out, &mut patches)?;
     let mut offsets = HashMap::new();
@@ -2849,22 +3081,33 @@ fn execute(parsed: &ParsedArgs) -> Result<ExitCode, String> {
         .collect();
 
     // 汇总所有源文件的函数表（编译期模拟与实参个数校验用；跨文件可见性由链接器保证）。
-    let mut prepared: Vec<(String, String)> = Vec::new();
-    let mut global_funcs: HashMap<String, FunctionDef> = HashMap::new();
+    // prepared 额外记录该文件是否 C++（.cpp），用于名字改编与重载解析。
+    let mut prepared: Vec<(String, String, bool)> = Vec::new();
+    let mut global_funcs: FuncTable = HashMap::new();
     for path in &sources {
         let raw = fs::read_to_string(path).map_err(|e| format!("读取 {path} 失败: {e}"))?;
         let source = preprocess_source(&raw, Path::new(path), &include_dirs)?;
-        for f in parse_functions(&source)? {
-            global_funcs.insert(f.name.clone(), f);
+        let is_cpp = Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("cpp"))
+            .unwrap_or(false);
+        let parsed = if is_cpp {
+            parse_functions_cpp(&source)?
+        } else {
+            parse_functions(&source)?
+        };
+        for f in parsed {
+            global_funcs.entry(f.name.clone()).or_default().push(f);
         }
-        prepared.push((path.clone(), source));
+        prepared.push((path.clone(), source, is_cpp));
     }
 
     // 编译源码 -> COFF；读取 .obj 输入 -> COFF。
     let mut objects: Vec<CoffObject> = Vec::new();
     let mut compiled_from: Vec<String> = Vec::new();
-    for (path, source) in &prepared {
-        objects.push(compile_object(source, &global_funcs)?);
+    for (path, source, is_cpp) in &prepared {
+        objects.push(compile_object(source, &global_funcs, *is_cpp)?);
         compiled_from.push(path.clone());
     }
     for path in &obj_inputs {
@@ -2984,9 +3227,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cpp_source() {
-        let err = parse_args(&v(&["main.cpp"])).unwrap_err();
-        assert!(err.contains("仅支持 C"));
+    fn accepts_cpp_source() {
+        let parsed = parse_args(&v(&["main.cpp"])).unwrap();
+        assert_eq!(parsed.sources, vec!["main.cpp"]);
     }
 
     #[test]
@@ -3071,12 +3314,12 @@ mod tests {
         assert!(code.contains(&0xE9)); // 回跳 jmp
     }
 
-    fn func_map(src: &str) -> HashMap<String, FunctionDef> {
-        parse_functions(src)
-            .unwrap()
-            .into_iter()
-            .map(|f| (f.name.clone(), f))
-            .collect()
+    fn func_map(src: &str) -> FuncTable {
+        let mut table: FuncTable = HashMap::new();
+        for f in parse_functions(src).unwrap() {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        table
     }
 
     #[test]
@@ -3085,7 +3328,7 @@ mod tests {
             "int add(int a, int b) { return a + b; } int main(void){ return add(2, 3); }",
         );
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         assert!(obj.text.contains(&0xE8)); // call rel32
         assert!(obj.relocs.is_empty(), "同文件调用应在对象内直接回填");
         assert!(obj
@@ -3109,10 +3352,10 @@ mod tests {
             "int add(int a, int b){ return a + b; } int main(){ return add(6, 7); }",
         ))
         .unwrap();
-        let map: HashMap<String, FunctionDef> = funcs
-            .into_iter()
-            .map(|f| (f.name.clone(), f))
-            .collect();
+        let mut map: FuncTable = HashMap::new();
+        for f in funcs {
+            map.entry(f.name.clone()).or_default().push(f);
+        }
         let vars = HashMap::new();
         assert_eq!(eval_with_vars("add(6, 7)", &vars, &map).unwrap(), 13);
         assert_eq!(
@@ -3128,7 +3371,7 @@ mod tests {
             "int a_very_long_function(void){ return 42; } int main(void){ return a_very_long_function(); }",
         );
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         let bytes = write_coff_object(&obj);
         assert_eq!(&bytes[0..2], &0x8664u16.to_le_bytes()); // Machine AMD64
         assert_eq!(&bytes[20..28], b".text\0\0\0"); // section name
@@ -3150,8 +3393,8 @@ mod tests {
         let mut funcs = func_map(&a_src);
         funcs.extend(func_map(&b_src));
 
-        let a = compile_object(&a_src, &funcs).unwrap();
-        let b = compile_object(&b_src, &funcs).unwrap();
+        let a = compile_object(&a_src, &funcs, false).unwrap();
+        let b = compile_object(&b_src, &funcs, false).unwrap();
         assert!(
             a.relocs.iter().any(|r| r.symbol == "add"),
             "main.obj 应有对 add 的外部重定位"
@@ -3181,7 +3424,7 @@ mod tests {
     fn linker_rejects_duplicate_and_undefined_symbols() {
         let src = strip_comments("int main(void){ return 0; }");
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         assert!(
             link_objects(&[obj.clone(), obj.clone()]).is_err(),
             "重复定义应报错"
@@ -3216,7 +3459,7 @@ mod tests {
     fn compiles_puts_with_string_argument() {
         let src = strip_comments("int main(void){ puts(\"hi\"); return 0; }");
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         // 有 __imp_puts 未定义符号与 IAT 重定位。
         assert!(obj
             .symbols
@@ -3265,7 +3508,7 @@ mod tests {
             "int main(void){ printf(\"n=%d\\n\", strlen(\"abc\")); return 0; }",
         );
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         for sym in ["__imp_printf", "__imp_strlen"] {
             assert!(
                 obj.symbols.iter().any(|s| s.name == sym && s.section == 0),
@@ -3297,7 +3540,7 @@ mod tests {
         );
 
         let funcs = func_map(&src);
-        let obj = compile_object(&src, &funcs).unwrap();
+        let obj = compile_object(&src, &funcs, false).unwrap();
         assert!(obj
             .symbols
             .iter()
@@ -3337,5 +3580,83 @@ mod tests {
         assert!(!out.contains("#include"));
         assert_eq!(declared_libc("printf"), Some(LibcKind::Printf));
         assert_eq!(declared_libc("scanf"), Some(LibcKind::Scanf));
+    }
+
+    #[test]
+    fn cpp_mangles_names_msvc_style() {
+        assert_eq!(mangle_name("add", 2, false), "add"); // C 不改编
+        assert_eq!(mangle_name("main", 0, true), "main"); // 入口不改编
+        assert_eq!(mangle_name("add", 2, true), "?add@@YAHHH@Z");
+        assert_eq!(mangle_name("add", 3, true), "?add@@YAHHHH@Z");
+        assert_eq!(mangle_name("foo", 0, true), "?foo@@YAHXZ");
+        assert_eq!(mangle_name("Math::add", 2, true), "?add@Math@@YAHHH@Z");
+    }
+
+    #[test]
+    fn cpp_parses_class_methods_and_overloads() {
+        let src = strip_comments(
+            "class Math { public: int add(int a, int b){ return a + b; } \
+             int add(int a, int b, int c){ return a + b + c; } }; \
+             int twice(int x){ return x + x; } int main(void){ return 0; }",
+        );
+        let funcs = parse_functions_cpp(&src).unwrap();
+        let add_count = funcs.iter().filter(|f| f.name == "Math::add").count();
+        assert_eq!(add_count, 2, "class 内两个重载都应被解析");
+        assert!(funcs
+            .iter()
+            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@YAHHH@Z"));
+        assert!(funcs
+            .iter()
+            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@YAHHHH@Z"));
+        assert!(funcs.iter().any(|f| f.name == "twice" && f.link_name == "?twice@@YAHH@Z"));
+        assert!(funcs.iter().any(|f| f.name == "main" && f.link_name == "main"));
+    }
+
+    #[test]
+    fn cpp_compiles_overload_calls_to_distinct_symbols() {
+        let src = strip_comments(
+            "int add(int a, int b){ return a + b; } \
+             int add(int a, int b, int c){ return a + b + c; } \
+             int main(void){ return add(1, 2) + add(1, 2, 3); }",
+        );
+        let mut table: FuncTable = HashMap::new();
+        for f in parse_functions_cpp(&src).unwrap() {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let obj = compile_object(&src, &table, true).unwrap();
+        // 两个重载各有一个已定义符号。
+        assert!(obj.symbols.iter().any(|s| s.name == "?add@@YAHHH@Z" && s.section == 1));
+        assert!(obj.symbols.iter().any(|s| s.name == "?add@@YAHHHH@Z" && s.section == 1));
+        assert!(obj.symbols.iter().any(|s| s.name == "main" && s.section == 1));
+        // 同文件调用应在对象内直接回填，不产生跨对象重定位。
+        assert!(obj.relocs.is_empty(), "重载均在本文件定义，调用应直接回填");
+        let result = link_objects(&[obj]).unwrap();
+        assert_eq!(result.entry, 0);
+    }
+
+    #[test]
+    fn cpp_class_method_call_compiles() {
+        let src = strip_comments(
+            "class Math { public: int twice(int x){ return x + x; } }; \
+             int main(void){ return Math::twice(4); }",
+        );
+        let mut table: FuncTable = HashMap::new();
+        for f in parse_functions_cpp(&src).unwrap() {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let obj = compile_object(&src, &table, true).unwrap();
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "?twice@Math@@YAHH@Z" && s.section == 1));
+    }
+
+    #[test]
+    fn cpp_bool_literals_evaluate() {
+        let vars = HashMap::new();
+        let funcs: FuncTable = HashMap::new();
+        assert_eq!(eval_with_vars("true", &vars, &funcs).unwrap(), 1);
+        assert_eq!(eval_with_vars("false", &vars, &funcs).unwrap(), 0);
+        assert_eq!(eval_with_vars("true + true + false", &vars, &funcs).unwrap(), 2);
     }
 }

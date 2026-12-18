@@ -122,8 +122,9 @@ source.c
 | 6 | 最小 libc + crt0（✅ 已完成 2026-12-18） | `puts("hi")` 输出 `hi`；内置 IAT/导入表 + crt0 启动桩；PE 双段 `.text`/`.idata` |
 | 6b | libc 扩展：`printf` / `strlen`（✅ 已完成 2026-12-18） | `printf("n=%d\n", strlen("abc"))` 输出并正确退出；`%d`/`%s`、字符串参数进任意参数寄存器、变参 AL=0 |
 | 6c | 头文件驱动的 libc + `scanf("%d", &变量)`（✅ 已完成 2026-12-18） | `rcl/include/` 收录 mingw-w64 公共领域 `stdio.h` 及其依赖头；解析器不再硬编码 scanf 命令；`guessnumber.c` 打印提示、从 stdin 读整数并输出 `You guessed: N` |
+| 6d | C++ 子集前端（阶段 I 起步，✅ 已完成 2026-12-18） | `.cpp` 源文件；`bool`/`true`/`false`；函数重载（按参数个数）；`class`/`struct` 静态成员函数 + `Class::method()`；MSVC 风格名字改编写进 COFF 符号表，跨 `.cpp` 按改编名链接。`cppdemo.cpp` 退出码 49、跨文件 `cpp_link.exe` 退出码 37；暂不含实例字段/this/继承/模板 |
 
-完成这 6 步后，RCL 才从“表达式玩具”变成**真正的最小 C 工具链**。
+完成这 6 步后，RCL 才从“表达式玩具”变成**真正的最小 C 工具链**；6d 在此之上开出第一个可运行的 C++ 子集。
 
 ---
 
@@ -148,6 +149,7 @@ source.c
 6. libc：`puts("ok"); return 0;` → 控制台输出 `ok`，退出码 0（✅ 已验证：`puts("hi")`→输出 hi/退出 0；多次输出+`\n` 转义→逐行输出/退出 7；跨文件+puts+obj 链接→start/from lib/退出 42）。
 7. libc 扩展：`printf("hello %d\n", 42)` → 输出 `hello 42`；`return strlen("hello")` → 退出码 5（✅ 已验证：`printf` `%d`/`%s`、字符串实参进 R8、`strlen` 编译期折叠与运行时 IAT 调用、`printf`+`strlen` 混合、跨文件/obj 链接均正确）。
 8. libc 输入：`guessnumber.c` 用 `#include <stdio.h>`（mingw-w64 公共领域真头文件）+ `scanf("%d", &guess)` 读取标准输入 → 输出 `Guess the number!` / `Please input your guess.` / `You guessed: 42`（✅ 已验证：管道输入 42，退出码 0；依赖头齐全，编译无警告）。DLL 仍用 Windows 自带的 msvcrt.dll，不打包系统 DLL。
+9. C++ 子集：`examples/cppdemo.cpp` 用 `.cpp` + `bool`/重载/`class` 静态成员函数 → 退出码 49 = `add(2,3)`+`add(1,2,3)`+`Math::twice(4)`+`Math::add(10,20)` = 5+6+8+30（✅ 已验证；跨文件 `cpp_main.cpp`+`cpp_math.cpp` 按改编名链接 → 退出码 37 = 25+12）。`cargo test` 28 项全过。
 
 ---
 
