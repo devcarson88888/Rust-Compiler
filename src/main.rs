@@ -196,7 +196,8 @@ fn print_help() {
     println!("      函数原型来自 rcl.exe 同级 include/ 或 /I 目录，导入表指向 msvcrt.dll；");
     println!("      printf 支持 %d 与 %s（最多 3 个实参），scanf(\"%d\", &变量) 读整数。");
     println!("C++ 子集 (.cpp): bool/true/false、函数重载（按参数个数）、");
-    println!("      class/struct 静态成员函数与 Class::method() 调用，MSVC 风格名字改编。");
+    println!("      class/struct 对象实例（Class obj;）、普通成员函数经对象调用并传 this（RCX）、");
+    println!("      this->字段 读写；static 方法才可用 Class::method()；MSVC 风格名字改编。");
     println!("      暂不支持对象实例字段/this、继承、模板、异常与 iostream 标准库。");
 }
 
@@ -663,7 +664,7 @@ fn find_main_body(src: &str) -> Result<&str, String> {
     Err("main 缺少 }".to_string())
 }
 
-/// 一个顶层 C 函数定义：返回类型固定 int，参数最多 4 个 int，函数体是语句列表。
+/// 一个顶层函数定义：返回类型固定 int，参数最多 4 个 int，函数体是语句列表。
 #[derive(Clone, Debug)]
 struct FunctionDef {
     name: String,
@@ -671,10 +672,77 @@ struct FunctionDef {
     body: Vec<Stmt>,
     /// 写入 COFF 符号表的链接名。C 源文件等于 name；C++ 源文件为改编名；main 恒为 "main"。
     link_name: String,
+    /// 是否为静态函数。全局函数恒为 true；类成员函数由 `static` 关键字决定。
+    /// 非静态成员函数有隐式 this 参数（RCX），且只能通过对象调用。
+    is_static: bool,
+    /// 所属类名（仅成员函数有值）。
+    class_name: Option<String>,
 }
 
 /// 函数表：同名函数可有多个重载（按参数个数区分）。
 type FuncTable = HashMap<String, Vec<FunctionDef>>;
+
+/// 类的静态信息：字段布局 + 方法是否为静态。对象本体分配在调用方栈帧上。
+#[derive(Clone, Debug, Default)]
+struct ClassDef {
+    /// (字段名, 相对对象基址的字节偏移)
+    fields: Vec<(String, u32)>,
+    /// (方法名, 是否 static)
+    methods: Vec<(String, bool)>,
+    /// 对象大小（4 字节对齐，至少 4）
+    size: u32,
+}
+
+type ClassTable = HashMap<String, ClassDef>;
+
+thread_local! {
+    /// 当前编译单元解析出的类信息（parse_functions_cpp 时填充）。
+    static CLASS_TABLE: std::cell::RefCell<ClassTable> = std::cell::RefCell::new(HashMap::new());
+    /// 当前函数里的局部对象：(对象名 -> (类名, 栈上基址偏移))。
+    static LOCAL_OBJECTS: std::cell::RefCell<HashMap<String, (String, u8)>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// 当前实例方法的 this 指针所在栈槽（8 字节，保存完整 64 位地址）。
+    static THIS_SLOT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// 当前正在编译的类名（实例方法内解析 this->field 用）。
+    static CURRENT_CLASS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn class_def(name: &str) -> Option<ClassDef> {
+    CLASS_TABLE.with(|t| t.borrow().get(name).cloned())
+}
+
+fn object_info(name: &str) -> Option<(String, u8)> {
+    LOCAL_OBJECTS.with(|o| o.borrow().get(name).cloned())
+}
+
+fn set_local_objects(map: HashMap<String, (String, u8)>) {
+    LOCAL_OBJECTS.with(|o| *o.borrow_mut() = map);
+}
+
+fn current_class() -> Option<String> {
+    CURRENT_CLASS.with(|c| c.borrow().clone())
+}
+
+fn this_slot() -> Option<u8> {
+    THIS_SLOT.with(|s| s.get())
+}
+
+fn field_offset(class: &str, field: &str) -> Option<u32> {
+    class_def(class)
+        .and_then(|c| c.fields.into_iter().find(|(n, _)| n == field))
+        .map(|(_, off)| off)
+}
+
+/// 查类里某个方法是静态还是实例；类/方法未声明时返回 None。
+fn method_is_static(class: &str, method: &str) -> Option<bool> {
+    class_def(class).and_then(|c| {
+        c.methods
+            .iter()
+            .find(|(n, _)| n == method)
+            .map(|(_, is_static)| *is_static)
+    })
+}
 
 /// 按实参个数解析重载；找不到该名字时返回 None（由调用方回退为裸符号，交给链接器）。
 fn resolve_func<'a>(funcs: &'a FuncTable, name: &str, argc: usize) -> Option<&'a FunctionDef> {
@@ -684,23 +752,29 @@ fn resolve_func<'a>(funcs: &'a FuncTable, name: &str, argc: usize) -> Option<&'a
 }
 
 /// MSVC x64 风格名字改编（简化：所有整数类型编码为 H）。
-/// `Math::add` 编为 `?add@Math@@YAHHH@Z`；全局 `add` 编为 `?add@@YAHHH@Z`。
-/// main 不改编，保证 CRT0 能定位入口；非 C++ 源文件也不改编。
+/// 全局函数 `add(int,int)` → `?add@@YAHHH@Z`；main 不改编，保证 CRT0 能定位入口。
+/// 非 C++ 源文件保持原名。
 fn mangle_name(name: &str, param_count: usize, is_cpp: bool) -> String {
     if !is_cpp || name == "main" {
         return name.to_string();
     }
-    let (plain, scope) = match name.rsplit_once("::") {
-        Some((class, method)) => (method.to_string(), format!("@{class}")),
-        None => (name.to_string(), String::new()),
-    };
-    // MSVC: @@YA + 返回类型 H + 各参数类型 H...；无参用 XZ，有参用 H...@Z。
-    let params = if param_count == 0 {
+    format!("?{name}@@YAH{}", mangle_suffix(param_count))
+}
+
+/// 成员函数改编：静态用 `SA`，public 非静态用 `QEAA`（MSVC x64）。
+/// `Math::twice(int)` 静态 → `?twice@Math@@SAHH@Z`，实例 → `?twice@Math@@QEAAHH@Z`。
+fn mangle_member(class: &str, method: &str, param_count: usize, is_static: bool) -> String {
+    let access = if is_static { "SA" } else { "QEAA" };
+    format!("?{method}@{class}@@{access}H{}", mangle_suffix(param_count))
+}
+
+/// 参数 Encoding：无参 `XZ`，有 n 个 int 参数则 `H`*n + `@Z`。
+fn mangle_suffix(param_count: usize) -> String {
+    if param_count == 0 {
         "XZ".to_string()
     } else {
         format!("{}@Z", "H".repeat(param_count))
-    };
-    format!("?{plain}{scope}@@YAH{params}")
+    }
 }
 
 fn parse_ident(bytes: &[u8], pos: &mut usize) -> Option<String> {
@@ -783,7 +857,21 @@ fn parse_functions_cpp(src: &str) -> Result<Vec<FunctionDef>, String> {
     parse_functions_impl(src, true)
 }
 
+/// 按名字选择链接符号：main/C 保持原名，C++ 全局用 YA，成员函数按 static 用 SA/QEAA。
+fn link_name_for(name: &str, param_count: usize, is_cpp: bool, is_static: bool) -> String {
+    if !is_cpp || name == "main" {
+        return name.to_string();
+    }
+    match name.rsplit_once("::") {
+        Some((class, method)) => mangle_member(class, method, param_count, is_static),
+        None => mangle_name(name, param_count, true),
+    }
+}
+
 fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, String> {
+    if is_cpp {
+        CLASS_TABLE.with(|t| t.borrow_mut().clear());
+    }
     let bytes = src.as_bytes();
     let mut funcs = Vec::new();
     let mut pos = 0usize;
@@ -800,7 +888,7 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
                 continue;
             }
         };
-        // class / struct 块：提取其中 `类型 名字(...) { ... }` 形式的成员函数。
+        // class / struct 块：收集字段与方法静态性，并提取成员函数体。
         if ret_type == "class" || ret_type == "struct" {
             pos = parse_class_block(bytes, pos, &mut funcs, is_cpp)?;
             continue;
@@ -810,7 +898,7 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
             continue;
         }
         skip_ws(bytes, &mut pos);
-        // 支持 Class::method 形式的作用域名。
+        // 支持 Class::method 形式的作用域名（类外定义）。
         let mut name = match parse_ident(bytes, &mut pos) {
             Some(n) => n,
             None => {
@@ -845,18 +933,27 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
         let mut body_pos = 0usize;
         let body = parse_stmts(body_bytes, &mut body_pos)?;
         pos = body_close + 1;
-        let link_name = mangle_name(&name, params.len(), is_cpp);
+        let (class_name, is_static) = match name.rsplit_once("::") {
+            Some((class, method)) => (
+                Some(class.to_string()),
+                method_is_static(class, method).unwrap_or(true),
+            ),
+            None => (None, true),
+        };
+        let link_name = link_name_for(&name, params.len(), is_cpp, is_static);
         funcs.push(FunctionDef {
             name,
             params,
             body,
             link_name,
+            is_static,
+            class_name,
         });
     }
     Ok(funcs)
 }
 
-/// 解析 class/struct 块：跳过访问说明符、字段与构造/析构声明，提取成员函数体。
+/// 解析 class/struct 块：记录字段布局与方法静态性，提取带函数体的成员函数。
 /// `pos` 指向类名之后的字节（在 `{` 之前或就是 `{`）。返回块结束后的位置。
 fn parse_class_block(
     bytes: &[u8],
@@ -865,13 +962,14 @@ fn parse_class_block(
     is_cpp: bool,
 ) -> Result<usize, String> {
     skip_ws(bytes, &mut pos);
-    let _class_name = parse_ident(bytes, &mut pos).unwrap_or_default();
+    let class_name = parse_ident(bytes, &mut pos).unwrap_or_default();
     skip_ws(bytes, &mut pos);
     if bytes.get(pos) != Some(&b'{') {
         return Err("class/struct 缺少 {".to_string());
     }
     let close = find_close(bytes, pos, b'{', b'}')?;
     let inner = &bytes[pos + 1..close];
+    let mut cdef = ClassDef::default();
     let mut ip = 0usize;
     loop {
         skip_ws(inner, &mut ip);
@@ -879,13 +977,18 @@ fn parse_class_block(
             break;
         }
         let start = ip;
-        let tok = match parse_ident(inner, &mut ip) {
+        let mut tok = match parse_ident(inner, &mut ip) {
             Some(t) => t,
             None => {
                 ip = start + 1;
                 continue;
             }
         };
+        let mut is_static = false;
+        if tok == "static" {
+            is_static = true;
+            tok = parse_ident(inner, &mut ip).unwrap_or_default();
+        }
         // 访问说明符 public: / private: / protected:
         if matches!(tok.as_str(), "public" | "private" | "protected") {
             skip_ws(inner, &mut ip);
@@ -898,12 +1001,15 @@ fn parse_class_block(
             ip = parse_class_block(inner, ip, funcs, is_cpp)?;
             continue;
         }
+        if matches!(tok.as_str(), "virtual" | "inline" | "friend") {
+            continue;
+        }
         if !is_return_type(&tok) {
             skip_unknown_top(inner, &mut ip, start);
             continue;
         }
         skip_ws(inner, &mut ip);
-        let method = match parse_ident(inner, &mut ip) {
+        let member = match parse_ident(inner, &mut ip) {
             Some(n) => n,
             None => {
                 skip_unknown_top(inner, &mut ip, start);
@@ -911,29 +1017,49 @@ fn parse_class_block(
             }
         };
         skip_ws(inner, &mut ip);
-        if inner.get(ip) != Some(&b'(') {
-            // 字段声明或构造声明：跳过。
-            skip_unknown_top(inner, &mut ip, start);
+        if inner.get(ip) == Some(&b'(') {
+            // 方法（可带函数体，也可只有原型）。
+            let pclose = find_close(inner, ip, b'(', b')')?;
+            let ptext = std::str::from_utf8(&inner[ip + 1..pclose]).map_err(|e| e.to_string())?;
+            let params = parse_params(ptext)?;
+            ip = pclose + 1;
+            skip_ws(inner, &mut ip);
+            cdef.methods.push((member.clone(), is_static));
+            if inner.get(ip) == Some(&b'{') {
+                let bclose = find_close(inner, ip, b'{', b'}')?;
+                let mut bp = 0usize;
+                let body = parse_stmts(&inner[ip + 1..bclose], &mut bp)?;
+                ip = bclose + 1;
+                let full = format!("{}::{}", class_name, member);
+                let link_name = link_name_for(&full, params.len(), is_cpp, is_static);
+                funcs.push(FunctionDef {
+                    name: full,
+                    params,
+                    body,
+                    link_name,
+                    is_static,
+                    class_name: Some(class_name.clone()),
+                });
+            } else {
+                skip_unknown_top(inner, &mut ip, start);
+            }
             continue;
         }
-        let pclose = find_close(inner, ip, b'(', b')')?;
-        let ptext = std::str::from_utf8(&inner[ip + 1..pclose]).map_err(|e| e.to_string())?;
-        let params = parse_params(ptext)?;
-        ip = pclose + 1;
-        skip_ws(inner, &mut ip);
-        if inner.get(ip) != Some(&b'{') {
-            skip_unknown_top(inner, &mut ip, start);
+        if inner.get(ip) == Some(&b';') {
+            // 字段声明：按 4 字节一个槽顺序排布。
+            cdef.fields.push((member, cdef.size));
+            cdef.size += 4;
+            ip += 1;
             continue;
         }
-        let bclose = find_close(inner, ip, b'{', b'}')?;
-        let mut bp = 0usize;
-        let body = parse_stmts(&inner[ip + 1..bclose], &mut bp)?;
-        ip = bclose + 1;
-        // 成员函数按静态方式编译（无 this），名字前缀类名。
-        let name = format!("{_class_name}::{method}");
-        let link_name = mangle_name(&name, params.len(), is_cpp);
-        funcs.push(FunctionDef { name, params, body, link_name });
+        skip_unknown_top(inner, &mut ip, start);
     }
+    if cdef.size == 0 {
+        cdef.size = 4;
+    }
+    CLASS_TABLE.with(|t| {
+        t.borrow_mut().insert(class_name, cdef);
+    });
     Ok(close + 1)
 }
 
@@ -1012,6 +1138,27 @@ impl<'a> ExprParser<'a> {
             }
         }
         Some(name)
+    }
+
+    /// 编译期解析实参列表，供普通函数与对象成员调用共用。
+    fn parse_args_compile(&mut self) -> Result<Vec<i32>, String> {
+        if !self.eat(b'(') {
+            return Err("函数调用缺少 (".to_string());
+        }
+        let mut args = Vec::new();
+        if !self.eat(b')') {
+            loop {
+                args.push(self.add()?);
+                if self.eat(b',') {
+                    continue;
+                }
+                if self.eat(b')') {
+                    break;
+                }
+                return Err("函数调用参数后缺少 , 或 )".to_string());
+            }
+        }
+        Ok(args)
     }
 
     fn parse(&mut self) -> Result<i32, String> {
@@ -1131,20 +1278,50 @@ impl<'a> ExprParser<'a> {
                 }
                 _ => {}
             }
-            if self.eat(b'(') {
-                let mut args = Vec::new();
-                if !self.eat(b')') {
-                    loop {
-                        args.push(self.add()?);
-                        if self.eat(b',') {
-                            continue;
-                        }
-                        if self.eat(b')') {
-                            break;
-                        }
-                        return Err("函数调用参数后缺少 , 或 )".to_string());
+            // 成员访问：对象方法调用模拟为对 Class::method 的调用；字段读取模拟为 0。
+            let member_sep = if self.eat(b'.') {
+                true
+            } else {
+                self.skip();
+                if self.src.get(self.pos) == Some(&b'-') && self.src.get(self.pos + 1) == Some(&b'>')
+                {
+                    self.pos += 2;
+                    true
+                } else {
+                    false
+                }
+            };
+            if member_sep {
+                let member = self
+                    .identifier()
+                    .ok_or_else(|| "成员访问缺少成员名".to_string())?;
+                if self.peek() == Some(b'(') {
+                    let args = self.parse_args_compile()?;
+                    let class = if name == "this" {
+                        current_class()
+                    } else {
+                        object_info(&name).map(|(c, _)| c)
+                    };
+                    if let Some(class) = class {
+                        let full = format!("{class}::{member}");
+                        return call_function(&full, &args, self.funcs, 0);
+                    }
+                    return Ok(0);
+                }
+                return Ok(0);
+            }
+            if name == "this" {
+                return Ok(0); // 编译期模拟时 this 指向的对象内容不可知
+            }
+            if self.peek() == Some(b'(') {
+                if let Some((class, method)) = name.rsplit_once("::") {
+                    if method_is_static(class, method) == Some(false) {
+                        return Err(format!(
+                            "非静态成员函数 {class}::{method} 必须通过对象调用（或把方法声明为 static）"
+                        ));
                     }
                 }
+                let args = self.parse_args_compile()?;
                 return call_function(&name, &args, self.funcs, 0);
             }
             return self
@@ -1281,6 +1458,11 @@ enum Stmt {
     Decl {
         name: String,
         init: Option<String>,
+    },
+    /// C++ 对象声明：`Math m;`，对象本体（字段）分配在调用方栈帧上。
+    ObjDecl {
+        name: String,
+        class: String,
     },
     Assign {
         name: String,
@@ -1606,6 +1788,19 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         return Ok(Stmt::Decl { name, init });
     }
 
+    // C++ 对象声明：`Class obj;`（两个标识符后紧跟分号；C 子集无此语法）。
+    let ident_start = *pos;
+    if let Some(class) = parse_ident(bytes, pos) {
+        if let Some(name) = parse_ident(bytes, pos) {
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b';') && is_ident_name(&class) && is_ident_name(&name) {
+                *pos += 1;
+                return Ok(Stmt::ObjDecl { name, class });
+            }
+        }
+        *pos = ident_start;
+    }
+
     let end = find_unquoted_byte(bytes, *pos, b';').ok_or("赋值语句缺少 ;")?;
     let text = std::str::from_utf8(&bytes[*pos..end])
         .map_err(|e| e.to_string())?
@@ -1652,6 +1847,21 @@ fn collect_slots(
                 }
                 slots.insert(name.clone(), *next_offset);
                 *next_offset += 4;
+            }
+            Stmt::ObjDecl { name, class } => {
+                if slots.contains_key(name) {
+                    return Err(format!("变量重复定义: {name}"));
+                }
+                let size = class_def(class).map(|c| c.size).unwrap_or(4);
+                if *next_offset + size as u8 > 0x70 {
+                    return Err("局部对象过多".to_string());
+                }
+                slots.insert(name.clone(), *next_offset);
+                LOCAL_OBJECTS.with(|o| {
+                    o.borrow_mut()
+                        .insert(name.clone(), (class.clone(), *next_offset))
+                });
+                *next_offset += size as u8;
             }
             Stmt::If { then, els, .. } => {
                 collect_slots(then, slots, next_offset)?;
@@ -1705,6 +1915,10 @@ fn simulate(
                     None => 0,
                 };
                 values.insert(name.clone(), value);
+            }
+            Stmt::ObjDecl { name, .. } => {
+                // 对象本身不是 int：编译期模拟只占位，字段读写模拟为 0。
+                values.insert(name.clone(), 0);
             }
             Stmt::Assign { name, expr } => {
                 let value = eval_with_vars(expr, values, funcs)?;
@@ -1894,6 +2108,66 @@ fn store_slot(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
         return Err("栈槽偏移过大".to_string());
     }
     out.extend_from_slice(&[0x89, 0x44, 0x24, offset]); // mov [rsp+off], eax
+    Ok(())
+}
+
+/// 拆分 `obj.field` / `obj->field` / `this->field`，返回 (对象名, 字段名)。
+fn parse_member_ref(text: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = text.strip_prefix("this->") {
+        if is_ident_name(rest) {
+            return Some(("this", rest));
+        }
+    }
+    if let Some((obj, field)) = text.split_once("->") {
+        if is_ident_name(obj) && is_ident_name(field) {
+            return Some((obj, field));
+        }
+    }
+    if let Some((obj, field)) = text.split_once('.') {
+        if is_ident_name(obj) && is_ident_name(field) {
+            return Some((obj, field));
+        }
+    }
+    None
+}
+
+/// lea rcx, [rsp+offset] —— 局部对象基址（不碰 eax）。
+fn lea_rcx_rsp(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("对象栈偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, offset]);
+    Ok(())
+}
+
+/// 把对象/this 的基址装入 RCX（Microsoft x64 ABI 的隐式 this 参数）。
+fn emit_object_base_rcx(out: &mut Vec<u8>, obj: &str) -> Result<(), String> {
+    if obj == "this" {
+        let off = this_slot().ok_or_else(|| "this 只能在非静态成员函数中使用".to_string())?;
+        out.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, off]); // mov rcx,[rsp+off]
+        Ok(())
+    } else {
+        let (_, base) = object_info(obj).ok_or_else(|| format!("未定义对象: {obj}"))?;
+        lea_rcx_rsp(out, base)
+    }
+}
+
+/// 把对象字段地址装入 RCX（不碰 eax），供随后的 mov eax,[rcx] / mov [rcx],eax 使用。
+fn emit_field_address_rcx(out: &mut Vec<u8>, obj: &str, field: &str) -> Result<(), String> {
+    let class = if obj == "this" {
+        current_class().ok_or_else(|| "this 只能在非静态成员函数中使用".to_string())?
+    } else {
+        object_info(obj)
+            .map(|(c, _)| c)
+            .ok_or_else(|| format!("未定义对象: {obj}"))?
+    };
+    let offset = field_offset(&class, field)
+        .ok_or_else(|| format!("类 {class} 没有字段 {field}"))?;
+    if offset > 0x7F {
+        return Err("字段偏移过大".to_string());
+    }
+    emit_object_base_rcx(out, obj)?;
+    out.extend_from_slice(&[0x48, 0x83, 0xC1, offset as u8]); // add rcx, imm8
     Ok(())
 }
 
@@ -2143,6 +2417,9 @@ impl<'a> RtExpr<'a> {
     }
 
     fn add(&mut self) -> Result<(), String> {
+        // 同一层里的顺序运算复用同一个临时槽：左值合成后该槽已失效。
+        // 只有括号/实参造成的递归才需要更深一层的槽，退出时归还。
+        let temp_base = self.temp_next;
         self.mul()?;
         loop {
             let op = match self.peek() {
@@ -2157,11 +2434,14 @@ impl<'a> RtExpr<'a> {
             self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax（右值）
             load_slot(self.out, Reg::Eax, temp)?; // 左值回到 eax
             emit_arith(self.out, Reg::Eax, Reg::Ecx, op);
+            self.temp_next = temp; // 归还本轮临时槽
         }
+        self.temp_next = temp_base;
         Ok(())
     }
 
     fn mul(&mut self) -> Result<(), String> {
+        let temp_base = self.temp_next;
         self.unary()?;
         loop {
             match self.peek() {
@@ -2173,29 +2453,20 @@ impl<'a> RtExpr<'a> {
                     self.out.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
                     load_slot(self.out, Reg::Eax, temp)?;
                     emit_arith(self.out, Reg::Eax, Reg::Ecx, Arith::Mul);
+                    self.temp_next = temp;
                 }
                 Some(b'/') => return Err("运行时除法暂不支持".to_string()),
                 _ => break,
             }
         }
+        self.temp_next = temp_base;
         Ok(())
     }
 
-    /// 解析并生成一次函数调用 name(arg, arg, ...)，结果留在 eax。
-    /// 内建 libc 函数（如 puts）通过 IAT 间接调用；其他函数按源码/外部符号生成 call rel32。
-    fn function_call(&mut self, name: &str) -> Result<(), String> {
-        // 库函数种类来自头文件声明，不再在解析器里硬编码 scanf 等名字。
-        match declared_libc(name) {
-            Some(LibcKind::StringArg) | Some(LibcKind::Length) => {
-                return self.libc_string_call(name)
-            }
-            Some(LibcKind::Printf) => return self.libc_printf_call(name),
-            Some(LibcKind::Scanf) => return self.scanf_call(name),
-            _ => {}
-        }
-
+    /// 解析实参列表 `(a, b, ...)`，每个实参求值后存入独立暂存槽，返回槽偏移列表。
+    fn parse_call_args(&mut self, name: &str) -> Result<Vec<u8>, String> {
         if !self.eat(b'(') {
-            return Err("函数调用缺少 (".to_string());
+            return Err(format!("函数 {name} 缺少 ("));
         }
         let mut stages = Vec::new();
         if !self.eat(b')') {
@@ -2218,22 +2489,27 @@ impl<'a> RtExpr<'a> {
                 "函数 {name} 的实参超过 4 个，Microsoft x64 ABI 最多支持 4 个寄存器参数"
             ));
         }
-        // 按实参个数解析重载，取定义的链接名（C++ 为改编名）；
-        // 若当前函数表没有定义（外部 obj 符号）：C++ 单元按 MSVC 规则改编该名字，
-        // C 单元保持裸名交给链接器。这样跨 .cpp 的 class 方法/函数能正确链接。
-        let link_name = resolve_func(self.funcs, name, stages.len())
-            .map(|f| f.link_name.clone())
-            .unwrap_or_else(|| {
-                if self.is_cpp {
-                    mangle_name(name, stages.len(), true)
-                } else {
-                    name.to_string()
-                }
-            });
-        for (i, stage) in stages.iter().enumerate() {
-            load_param_reg(self.out, i, *stage)?;
+        Ok(stages)
+    }
+
+    /// 按函数表中的定义取链接名；无定义（外部 obj）时按当前语言规则改编。
+    fn resolve_link_name(&self, name: &str, argc: usize) -> String {
+        if let Some(func) = resolve_func(self.funcs, name, argc) {
+            return func.link_name.clone();
         }
-        // call rel32：目标在链接（patch）阶段按函数链接名回填。
+        if !self.is_cpp {
+            return name.to_string();
+        }
+        match name.rsplit_once("::") {
+            Some((class, method)) => {
+                mangle_member(class, method, argc, method_is_static(class, method).unwrap_or(true))
+            }
+            None => mangle_name(name, argc, true),
+        }
+    }
+
+    /// 生成 call rel32，目标链接名由链接器/本对象回填。返回值按 ABI 留在 eax。
+    fn emit_call(&mut self, link_name: String) -> Result<(), String> {
         self.out.push(0xE8);
         let imm = self.out.len();
         self.out.extend_from_slice(&[0, 0, 0, 0]);
@@ -2241,8 +2517,65 @@ impl<'a> RtExpr<'a> {
             imm_offset: imm,
             target: PatchTarget::Function(link_name),
         });
-        // 返回值按 ABI 在 eax，已经是约定的结果寄存器。
         Ok(())
+    }
+
+    /// 解析并生成一次函数调用 name(arg, arg, ...)，结果留在 eax。
+    /// 内建 libc 函数（如 puts）通过 IAT 间接调用；其他函数按源码/外部符号生成 call rel32。
+    fn function_call(&mut self, name: &str) -> Result<(), String> {
+        // 库函数种类来自头文件声明，不再在解析器里硬编码 scanf 等名字。
+        match declared_libc(name) {
+            Some(LibcKind::StringArg) | Some(LibcKind::Length) => {
+                return self.libc_string_call(name)
+            }
+            Some(LibcKind::Printf) => return self.libc_printf_call(name),
+            Some(LibcKind::Scanf) => return self.scanf_call(name),
+            _ => {}
+        }
+        if let Some((class, method)) = name.rsplit_once("::") {
+            if method_is_static(class, method) == Some(false) {
+                return Err(format!(
+                    "非静态成员函数 {class}::{method} 必须通过对象调用（或把方法声明为 static）"
+                ));
+            }
+        }
+        let stages = self.parse_call_args(name)?;
+        for (i, stage) in stages.iter().enumerate() {
+            load_param_reg(self.out, i, *stage)?;
+        }
+        let link_name = self.resolve_link_name(name, stages.len());
+        self.emit_call(link_name)
+    }
+
+    /// 生成对象上的成员调用 `obj.method(args)`：非静态方法把对象基址作为隐式 this 放进 RCX，
+    /// 显式参数顺延到 RDX/R8/R9；静态方法无 this，按普通调用处理。
+    fn member_call(&mut self, obj: &str, method: &str) -> Result<(), String> {
+        let class = if obj == "this" {
+            current_class().ok_or_else(|| "this 只能在非静态成员函数中使用".to_string())?
+        } else {
+            object_info(obj)
+                .map(|(c, _)| c)
+                .ok_or_else(|| format!("未定义对象: {obj}"))?
+        };
+        let full = format!("{class}::{method}");
+        let declared_static = method_is_static(&class, method);
+        // 类里没声明该方法时（可能定义在别的 .obj）：通过对象调用按非静态处理。
+        let is_instance = declared_static.map(|s| !s).unwrap_or(true);
+        let stages = self.parse_call_args(&full)?;
+        let reg_base = if is_instance { 1 } else { 0 };
+        if stages.len() + reg_base > 4 {
+            return Err("成员调用参数过多（含 this 最多 4 个寄存器参数）".to_string());
+        }
+        for (i, stage) in stages.iter().enumerate() {
+            load_param_reg(self.out, i + reg_base, *stage)?;
+        }
+        if is_instance {
+            emit_object_base_rcx(self.out, obj)?;
+        }
+        let link_name = resolve_func(self.funcs, &full, stages.len())
+            .map(|f| f.link_name.clone())
+            .unwrap_or_else(|| mangle_member(&class, method, stages.len(), !is_instance));
+        self.emit_call(link_name)
     }
 
     /// 生成对 libc 单字符串参数函数（puts）的调用：
@@ -2366,6 +2699,31 @@ impl<'a> RtExpr<'a> {
                 mov_imm(self.out, Reg::Eax, 0);
                 return Ok(());
             }
+            // 成员访问：obj.field / obj->field / this->field，或 obj.method(...)
+            let member_sep = if self.eat(b'.') {
+                true
+            } else {
+                self.skip();
+                if self.bytes.get(self.pos) == Some(&b'-')
+                    && self.bytes.get(self.pos + 1) == Some(&b'>')
+                {
+                    self.pos += 2;
+                    true
+                } else {
+                    false
+                }
+            };
+            if member_sep {
+                let member = self
+                    .identifier()
+                    .ok_or_else(|| "成员访问缺少成员名".to_string())?;
+                if self.peek() == Some(b'(') {
+                    return self.member_call(&name, &member);
+                }
+                emit_field_address_rcx(self.out, &name, &member)?;
+                self.out.extend_from_slice(&[0x8B, 0x01]); // mov eax, [rcx]
+                return Ok(());
+            }
             if self.peek() == Some(b'(') {
                 return self.function_call(&name);
             }
@@ -2432,12 +2790,30 @@ fn gen_stmts(
                 };
                 values.insert(name.clone(), value);
             }
-            Stmt::Assign { name, expr } => {
+            Stmt::ObjDecl { name, class } => {
                 let offset = *slots
                     .get(name)
-                    .ok_or_else(|| format!("未定义变量: {name}"))?;
-                emit_runtime_expr(expr, slots, funcs, out, patches)?;
-                store_slot(out, offset)?;
+                    .ok_or_else(|| format!("未定义对象: {name}"))?;
+                let size = class_def(class).map(|c| c.size).unwrap_or(4);
+                for i in 0..(size / 4) {
+                    mov_imm(out, Reg::Eax, 0);
+                    store_slot(out, offset + (i as u8) * 4)?;
+                }
+                values.insert(name.clone(), 0);
+            }
+            Stmt::Assign { name, expr } => {
+                if let Some((obj, field)) = parse_member_ref(name) {
+                    // 先算值到 eax，再取字段地址到 rcx（不破坏 eax），最后写回。
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                    emit_field_address_rcx(out, obj, field)?;
+                    out.extend_from_slice(&[0x89, 0x01]); // mov [rcx], eax
+                } else {
+                    let offset = *slots
+                        .get(name)
+                        .ok_or_else(|| format!("未定义变量: {name}"))?;
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                    store_slot(out, offset)?;
+                }
                 let value = eval_with_vars(expr, values, funcs)?;
                 values.insert(name.clone(), value);
             }
@@ -2628,14 +3004,29 @@ fn compile_function(
 ) -> Result<i32, String> {
     emit_prologue(out);
 
+    // 每个函数独占一组对象/this 上下文；thread_local 在编译期单线程顺序使用。
+    set_local_objects(HashMap::new());
+    THIS_SLOT.with(|s| s.set(None));
+    CURRENT_CLASS.with(|c| *c.borrow_mut() = func.class_name.clone());
+
     // 局部变量与形参统一分配栈槽，从 shadow space 之后开始。
     let mut slots = HashMap::new();
     let mut next_offset = SHADOW_END;
+    let is_instance = func.class_name.is_some() && !func.is_static;
+    if is_instance {
+        // Microsoft x64：非静态成员函数的 this 走 RCX，占 8 字节存完整 64 位地址。
+        let off = next_offset;
+        out.extend_from_slice(&[0x48, 0x89, 0x4C, 0x24, off]); // mov [rsp+off], rcx
+        slots.insert("this".to_string(), off);
+        THIS_SLOT.with(|s| s.set(Some(off)));
+        next_offset += 8;
+    }
+    let param_reg_base = if is_instance { 1 } else { 0 };
     for (index, param) in func.params.iter().enumerate() {
         if slots.contains_key(param) {
             return Err(format!("形参重复: {param}"));
         }
-        spill_param_reg(out, index, next_offset)?; // 把 rcx/rdx/r8/r9 存入形参槽
+        spill_param_reg(out, index + param_reg_base, next_offset)?; // rcx/rdx/r8/r9
         slots.insert(param.clone(), next_offset);
         next_offset += 4;
     }
@@ -2648,7 +3039,8 @@ fn compile_function(
     }
     let return_value = simulate(&func.body, &mut sim_values, funcs)?.unwrap_or(0);
 
-    let mut values = HashMap::new();
+    // 代码生成阶段也需要形参/局部变量的编译期值（如 `this->x = this->x + 参数`）。
+    let mut values = sim_values.clone();
     gen_stmts(&func.body, &mut values, &slots, funcs, out, global_patches)?;
 
     // 兜底出口：正常落到函数末尾时返回模拟得到的值。
@@ -2764,6 +3156,8 @@ fn compile_body_for_test(body: &str, out: &mut Vec<u8>) -> Result<i32, String> {
         params: Vec::new(),
         body: parse_stmts(body.as_bytes(), &mut 0usize)?,
         link_name: "main".to_string(),
+        is_static: true,
+        class_name: None,
     };
     let mut funcs: FuncTable = HashMap::new();
     funcs.insert("main".to_string(), vec![main_func.clone()]);
@@ -3589,7 +3983,10 @@ mod tests {
         assert_eq!(mangle_name("add", 2, true), "?add@@YAHHH@Z");
         assert_eq!(mangle_name("add", 3, true), "?add@@YAHHHH@Z");
         assert_eq!(mangle_name("foo", 0, true), "?foo@@YAHXZ");
-        assert_eq!(mangle_name("Math::add", 2, true), "?add@Math@@YAHHH@Z");
+        // 成员函数：静态 SA，非静态 QEAA（MSVC x64）
+        assert_eq!(mangle_member("Math", "add", 2, true), "?add@Math@@SAHHH@Z");
+        assert_eq!(mangle_member("Math", "twice", 1, false), "?twice@Math@@QEAAHH@Z");
+        assert_eq!(mangle_member("Math", "go", 0, false), "?go@Math@@QEAAHXZ");
     }
 
     #[test]
@@ -3604,10 +4001,10 @@ mod tests {
         assert_eq!(add_count, 2, "class 内两个重载都应被解析");
         assert!(funcs
             .iter()
-            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@YAHHH@Z"));
+            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@QEAAHHH@Z"));
         assert!(funcs
             .iter()
-            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@YAHHHH@Z"));
+            .any(|f| f.name == "Math::add" && f.link_name == "?add@Math@@QEAAHHHH@Z"));
         assert!(funcs.iter().any(|f| f.name == "twice" && f.link_name == "?twice@@YAHH@Z"));
         assert!(funcs.iter().any(|f| f.name == "main" && f.link_name == "main"));
     }
@@ -3635,9 +4032,9 @@ mod tests {
     }
 
     #[test]
-    fn cpp_class_method_call_compiles() {
+    fn cpp_static_method_call_compiles() {
         let src = strip_comments(
-            "class Math { public: int twice(int x){ return x + x; } }; \
+            "class Math { public: static int twice(int x){ return x + x; } }; \
              int main(void){ return Math::twice(4); }",
         );
         let mut table: FuncTable = HashMap::new();
@@ -3648,7 +4045,46 @@ mod tests {
         assert!(obj
             .symbols
             .iter()
-            .any(|s| s.name == "?twice@Math@@YAHH@Z" && s.section == 1));
+            .any(|s| s.name == "?twice@Math@@SAHH@Z" && s.section == 1));
+        assert!(obj.relocs.is_empty(), "同文件调用应直接回填");
+    }
+
+    #[test]
+    fn cpp_rejects_non_static_call_without_object() {
+        let src = strip_comments(
+            "class Math { public: int twice(int x){ return x + x; } }; \
+             int main(void){ return Math::twice(4); }",
+        );
+        let mut table: FuncTable = HashMap::new();
+        for f in parse_functions_cpp(&src).unwrap() {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let err = compile_object(&src, &table, true).unwrap_err();
+        assert!(err.contains("必须通过对象调用"), "实际错误: {err}");
+    }
+
+    #[test]
+    fn cpp_instance_call_uses_this_and_fields() {
+        let src = strip_comments(
+            "class Box { public: int value; int add(int x){ this->value = this->value + x; return this->value; } }; \
+             int main(void){ Box b; return b.add(7); }",
+        );
+        let mut table: FuncTable = HashMap::new();
+        for f in parse_functions_cpp(&src).unwrap() {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let class = class_def("Box").expect("应记录 Box 类信息");
+        assert_eq!(class.size, 4);
+        assert_eq!(field_offset("Box", "value"), Some(0));
+        assert_eq!(method_is_static("Box", "add"), Some(false));
+        let obj = compile_object(&src, &table, true).unwrap();
+        assert!(obj
+            .symbols
+            .iter()
+            .any(|s| s.name == "?add@Box@@QEAAHH@Z" && s.section == 1));
+        assert!(obj.relocs.is_empty(), "同文件对象调用应直接回填");
+        let result = link_objects(&[obj]).unwrap();
+        assert_eq!(result.entry, 0);
     }
 
     #[test]

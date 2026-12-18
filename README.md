@@ -125,11 +125,14 @@ You guessed: 42
 
 - `bool` / `true` / `false`（按 int 处理，1 / 0）
 - **函数重载**：同名函数按参数个数区分（如 `add(int,int)` 与 `add(int,int,int)`）
-- **`class` / `struct`**：静态成员函数，通过 `Class::method(...)` 调用（成员函数按静态方式编译，无 `this`）
-- **MSVC 风格名字改编**：C++ 函数符号写成 `?add@@YAHHH@Z`、`?twice@Math@@YAHH@Z`，进入 COFF 符号表；跨 `.cpp` 文件按改编名链接
+- **`class` / `struct` 对象实例**：`Math m;` 在调用方栈帧上分配对象（int 字段，4 字节对齐）
+- **普通成员函数**：必须用对象调用 `m.twice(4)`；编译器把对象地址作为隐式 `this` 放进 RCX，显式参数顺延到 RDX/R8/R9。直接写 `Math::twice(4)` 会报错
+- **`static` 成员函数**：没有 `this`，可以且只能通过 `Class::method(...)` 调用
+- **`this->field`**：实例方法内可读写对象字段
+- **MSVC 风格名字改编**：全局 `?add@@YAHHH@Z`、静态成员 `?twice@Math@@SAHH@Z`、实例成员 `?twice@Math@@QEAAHH@Z`，写进 COFF 符号表；跨 `.cpp` 按改编名链接
 - C 源文件（`.c`）的函数名保持原样，与既有 `.obj` 完全兼容
 
-`examples/cppdemo.cpp` 是完整样例（重载 + class + bool），退出码 49：
+`examples/cppdemo.cpp` 是完整样例（对象调用 + `this` + static + 重载 + bool），退出码 94：
 
 ```cpp
 class Math {
@@ -137,25 +140,31 @@ public:
     int twice(int x) { return x + x; }
     int add(int a, int b) { return a + b; }
 };
-int add(int a, int b) { return a + b; }
-int add(int a, int b, int c) { return a + b + c; }
+class StaticMath {
+public:
+    static int twice(int x) { return x + x; }
+};
+class Counter {
+public:
+    int value;
+    int add(int x) { this->value = this->value + x; return this->value; }
+};
 int main(void) {
-    bool flag = true;
-    int a = add(2, 3);          // 5
-    int b = add(1, 2, 3);       // 6
-    int c = Math::twice(4);     // 8
-    int d = Math::add(10, 20);  // 30
-    if (flag == true) return a + b + c + d; // 49
-    return 0;
+    Math m;
+    Counter counter;
+    int c = m.twice(4);             // 8  (this = &m)
+    int e = StaticMath::twice(4);   // 8  (static, 无 this)
+    int g = counter.add(7);         // 7  (this->value)
+    return c + e + g;              // 完整样例还包含重载与 bool，总计 94
 }
 ```
 
 ```
 rcl.exe examples/cppdemo.cpp -Fecppdemo.exe
-.\cppdemo.exe    # 退出码 49
+.\cppdemo.exe    # 退出码 94
 ```
 
-**暂不支持**：对象实例字段 / `this` 指针、构造函数 / 析构函数、继承、虚函数、模板、异常、引用语义、`iostream` / STL。这些属于后续阶段（见 `ROADMAP.md` 阶段 I/J）。
+**暂不支持**：构造函数 / 析构函数、继承、虚函数、多字段数组、模板、异常、引用语义、`iostream` / STL。这些属于后续阶段（见 `ROADMAP.md` 阶段 I/J）。
 
 ---
 
