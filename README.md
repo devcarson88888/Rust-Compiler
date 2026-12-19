@@ -310,7 +310,52 @@ build/
 
 ---
 
-## 7. 目录结构
+## 7. MSVC 风格安装器
+
+`setup.exe` 是一个**单文件、零依赖**的安装器（纯 Rust 编写，`rcl.exe` + 头文件 + 样例 + 文档全部嵌入自身），提供和 MSVC 类似的安装体验：
+
+```powershell
+# 默认安装到 %LOCALAPPDATA%\Programs\RCL
+.\setup.exe
+
+# 指定目录并静默安装
+.\setup.exe -install "C:\Program Files\RCL" -quiet
+
+# 只解压，不改 PATH / 注册表 / 快捷方式
+.\setup.exe -install "D:\rcl-portable" -portable
+
+# 卸载（不带目录时从注册表查找）
+.\setup.exe -uninstall
+```
+
+安装器会做四件事：
+
+1. 释放编译器、`include/`（含 `sdks/`）、`examples/`（源码）、`.vscode/` 与文档；
+2. 把安装目录加入**用户 PATH**，并设置 `RCL_HOME`；
+3. 写入 `HKCU\...\Uninstall\RCL`，可在「设置 → 应用 → 安装的应用」里卸载；
+4. 创建开始菜单快捷方式 **RCL Developer Command Prompt**。
+
+`rclvars.bat` 是 `vcvarsall.bat` 的对应物，用于初始化当前终端：
+
+```bat
+"C:\Users\<你>\AppData\Local\Programs\RCL\rclvars.bat" x64
+```
+
+它会设置 `RCL_HOME` / `INCLUDE` / `PATH`；开始菜单快捷方式就是 `cmd /k rclvars.bat x64`。新开的终端会自动从用户 PATH 找到 `rcl`，无需手动初始化。
+
+> **重要**：请在 **PowerShell / cmd** 中运行 `setup.exe`。Git Bash 会把 `/help`、`/quiet` 这类斜杠参数改写成路径（如 `.../PortableGit/help`）。统一用短横线形式 `-help` / `-quiet` / `-install` 也可以避开；安装器对改写的路径有检测并会拒绝执行。
+
+构建安装器（需先构建编译器）：
+
+```bash
+cargo build --release
+cd installer && cargo build --release
+# 产物：installer/target/release/rcl-setup.exe
+```
+
+---
+
+## 8. 目录结构
 
 ```
 rcl/
@@ -336,6 +381,9 @@ rcl/
 │   ├── mylib.c          # DLL 示例：导出 add/mul/square
 │   └── uselib.c         # 用 @dllimport 调用 mylib.dll，退出码 128
 ├── .vscode/             # VS Code 集成：tasks.json / launch.json / c_cpp_properties.json
+├── installer/           # 单文件安装器（build.rs 嵌入全部发布文件）
+│   ├── build.rs         # 从 include/ examples/ .vscode/ 文档 + rcl.exe  harvest payload
+│   └── src/main.rs      # setup.exe：安装 / PATH / 注册表 / 快捷方式 / 卸载
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态
 ├── Cargo.toml
@@ -346,6 +394,6 @@ rcl/
 
 ---
 
-## 8. 许可证
+## 9. 许可证
 
 头文件来自 mingw-w64，属公共领域，见 `include/DISCLAIMER.PD` 与 `include/DISCLAIMER`。RCL 本身代码按仓库协议使用。

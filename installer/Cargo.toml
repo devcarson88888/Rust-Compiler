@@ -1,0 +1,8 @@
+[package]
+name = "rcl-setup"
+version = "0.1.0"
+edition = "2021"
+description = "Self-contained MSVC-style installer for the RCL C/C++ compiler"
+build = "build.rs"
+
+[dependencies]
