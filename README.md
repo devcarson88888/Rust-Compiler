@@ -246,6 +246,7 @@ rcl/
 │   ├── stdio.h
 │   └── ...
 ├── examples/
+│   ├── hello.c          # 最小 Hello World (C)，VS Code 构建演示，退出码 0
 │   ├── guessnumber.c    # 猜数字示例 (C)
 │   ├── allfeatures.c    # C 语法综合示例，退出码 81
 │   ├── allfeatures2.c   # 逗号/递归/goto/指针/浮点/多维数组，退出码 149
