@@ -198,6 +198,59 @@ rcl.exe -nologo -I include examples/window.c examples/window.cpp -Fewindow.exe
 
 > 限制：rcl 目前没有函数指针 / `struct` 布局 / 全局变量，所以窗口用 `MessageBoxA`（系统自带窗口类）实现，而不是 `CreateWindowEx` + `WndProc` 自绘窗口。
 
+### 系统库头文件 + DLL 二进制
+
+rcl 支持两类“库”：
+
+**1. 头文件库（编译期声明 → 导入表）**。`include/` 下每个头文件的函数原型都会驱动 IAT 导入，按函数名字自动落到对应系统 DLL：
+
+| 头文件 | 覆盖函数（节选） | 导入 DLL |
+|---|---|---|
+| `stdio.h` | `printf` / `puts` / `strlen` / `scanf` | `msvcrt.dll` |
+| `stdlib.h` | `abs` / `atoi` / `rand` / `srand` / `exit` | `msvcrt.dll` |
+| `string.h` | `strcmp` / `stricmp` / `strncmp` / `strchr` | `msvcrt.dll` |
+| `ctype.h` | `toupper` / `tolower` / `isdigit` / `isalpha` | `msvcrt.dll` |
+| `time.h` | `time` / `clock` / `difftime` | `msvcrt.dll` |
+| `windows.h` | `MessageBoxA` / `GetTickCount` / `GetSystemMetrics` / `LoadLibraryA` … | `user32.dll` / `kernel32.dll` / `advapi32.dll` |
+
+综合样例 `examples/libdemo.c` 一次引入五个头文件，运行退出码 132：
+
+```powershell
+rcl.exe -nologo -I include examples/libdemo.c -Felibdemo.exe
+.\examples\libdemo.exe
+echo $LASTEXITCODE   # 132
+```
+
+> 限制：只收录能用 ≤4 个整数/字符串/指针实参调用的函数；浮点形参函数（`sqrt` / `pow` 等）和 C++ `iostream`/STL 暂不支持。
+
+**2. DLL 二进制（`/dll` + `/export`）**。`-dll` 让链接器生成真正的 PE DLL：入口是恒返回 TRUE 的 `DllMain`，追加 `.edata` 导出表，设置 `IMAGE_FILE_DLL` 特征位。`/export:<名字>` 指定导出函数，可重复；`/export:别名=内部名` 支持改名（C++ 改编名很有用）。
+
+```powershell
+# 生成导出 add/mul/square 的 DLL
+rcl.exe -nologo -dll -export:add -export:mul -export:square -Femylib.dll examples/mylib.c
+```
+
+生成的 `mylib.dll` 可被 Python `ctypes` 或任何 Win32 程序加载：
+
+```python
+import ctypes
+dll = ctypes.CDLL("mylib.dll")
+assert dll.add(2, 3) == 5
+```
+
+**3. 用 DLL（`@dllimport`）**。调用方头文件用 `@dllimport <dll> <符号...>` 声明符号来自哪个 DLL，rcl 生成 IAT 间接调用。`examples/uselib.c` + `include/mylib.h` 是完整示例：
+
+```c
+/* mylib.h */
+@dllimport mylib.dll add mul square
+int add(int a, int b);
+```
+
+```powershell
+rcl.exe -nologo -I include examples/uselib.c -Feuselib.exe
+# uselib.exe 与 mylib.dll 放同一目录，运行退出码 128 (=5+42+81)
+```
+
 ---
 
 ## 5. make all — 编译全部 C / C++ 样例
@@ -262,9 +315,14 @@ build/
 ```
 rcl/
 ├── src/main.rs          # 编译器 + 链接器全部逻辑（词法/语法/后端/COFF/PE）
-├── include/             # mingw-w64 公共领域头文件 + 许可证
+├── include/             # mingw-w64 公共领域头文件 + RCL 自制声明头
 │   ├── stdio.h
-│   ├── windows.h        # 最小 Win32 声明（MessageBoxA 等）→ IAT 导入
+│   ├── stdlib.h         # abs/atoi/rand → msvcrt.dll
+│   ├── string.h         # strcmp/strchr → msvcrt.dll
+│   ├── ctype.h          # toupper/isdigit → msvcrt.dll
+│   ├── time.h           # time/clock → msvcrt.dll
+│   ├── windows.h        # Win32 声明 → user32/kernel32/advapi32.dll
+│   ├── mylib.h          # @dllimport 自定义 DLL 示例
 │   └── ...
 ├── examples/
 │   ├── hello.c          # 最小 Hello World (C)，VS Code 构建演示，退出码 0
@@ -273,7 +331,10 @@ rcl/
 │   ├── allfeatures2.c   # 逗号/递归/goto/指针/浮点/多维数组，退出码 149
 │   ├── cppdemo.cpp      # 对象/this/static 示例 (C++)
 │   ├── window.c         # 混合语言窗口示例：C 侧 main（C 用 1 次）
-│   └── window.cpp       # 混合语言窗口示例：C++ 侧弹窗（C++ 用 1 次）
+│   ├── window.cpp       # 混合语言窗口示例：C++ 侧弹窗（C++ 用 1 次）
+│   ├── libdemo.c        # 系统库头文件综合示例，退出码 132
+│   ├── mylib.c          # DLL 示例：导出 add/mul/square
+│   └── uselib.c         # 用 @dllimport 调用 mylib.dll，退出码 128
 ├── .vscode/             # VS Code 集成：tasks.json / launch.json / c_cpp_properties.json
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态

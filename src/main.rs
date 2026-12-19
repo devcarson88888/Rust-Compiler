@@ -34,6 +34,28 @@ fn default_libc() -> LibcTable {
 
 thread_local! {
     static LIBC_DECLS: RefCell<LibcTable> = RefCell::new(default_libc());
+    // 自定义 DLL 导入：符号名 -> DLL 文件名（由 @dllimport 声明填充）。
+    static DLL_SYMBOLS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// 声明一组符号来自指定 DLL，并按 Win32 方式（IAT 间接调用）生成调用。
+fn register_dll_import(dll: &str, syms: &[String]) {
+    DLL_SYMBOLS.with(|m| {
+        let mut m = m.borrow_mut();
+        for s in syms {
+            m.insert(s.clone(), dll.to_string());
+        }
+    });
+    LIBC_DECLS.with(|t| {
+        let mut t = t.borrow_mut();
+        for s in syms {
+            t.insert(s.clone(), LibcKind::Win32);
+        }
+    });
+}
+
+fn symbol_dll(sym: &str) -> Option<String> {
+    DLL_SYMBOLS.with(|m| m.borrow().get(sym).cloned())
 }
 
 fn declared_libc(name: &str) -> Option<LibcKind> {
@@ -41,7 +63,18 @@ fn declared_libc(name: &str) -> Option<LibcKind> {
 }
 
 fn merge_libc_decls(table: LibcTable) {
-    LIBC_DECLS.with(|decls| decls.borrow_mut().extend(table));
+    LIBC_DECLS.with(|decls| {
+        let mut all = decls.borrow_mut();
+        for (name, kind) in table {
+            // @dllimport 声明的符号强制走 Win32（IAT）路径，不受原型默认推断影响。
+            let kind = if symbol_dll(&name).is_some() {
+                LibcKind::Win32
+            } else {
+                kind
+            };
+            all.insert(name, kind);
+        }
+    });
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -52,6 +85,8 @@ struct ParsedArgs {
     compile_only: bool,
     nologo: bool,
     help: bool,
+    build_dll: bool,       // /DLL：生成带导出表的 Windows DLL
+    exports: Vec<String>,  // /EXPORT:name 或 /EXPORT:public=internal
 }
 
 fn banner() -> String {
@@ -109,6 +144,23 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 parsed.nologo = true;
             } else if upper == "/C" {
                 parsed.compile_only = true;
+            } else if upper == "/DLL" {
+                parsed.build_dll = true;
+            } else if upper.starts_with("/EXPORT") {
+                let spec = if upper == "/EXPORT" {
+                    let value = args
+                        .get(i + 1)
+                        .ok_or_else(|| format!("选项 {original} 缺少参数"))?;
+                    i += 1;
+                    value.clone()
+                } else {
+                    // /EXPORT:name 或 /EXPORT:alias=internal
+                    opt[7..].trim_start_matches(':').to_string()
+                };
+                if spec.is_empty() {
+                    return Err(format!("选项 {original} 的导出名不能为空"));
+                }
+                parsed.exports.push(spec);
             } else if matches!(
                 upper.as_str(),
                 "/O1" | "/O2" | "/OD" | "/OX" | "/ZI" | "/Z7" | "/WX" | "/SHOWINCLUDES"
@@ -173,9 +225,11 @@ fn print_help() {
     println!();
     println!("支持的选项:");
     for line in [
-        "/Fe<文件>       输出 EXE 文件名",
+        "/Fe<文件>       输出 EXE / DLL 文件名",
         "/Fo<文件>       /c 时输出目标文件名（单源文件）",
         "/c              只编译生成 .obj，不链接",
+        "/dll            生成 Windows DLL（带 .edata 导出表与 DllMain）",
+        "/export:<名字>  导出函数（可重复；/export:别名=内部名 支持改名）",
         "/nologo         不显示版权横幅",
         "/? /help        显示本帮助",
         "/link <选项...> 解析但内置链接器忽略",
@@ -188,6 +242,7 @@ fn print_help() {
     println!("  rcl /c util.c                     生成 util.obj");
     println!("  rcl main.obj util.obj /Feapp.exe  直接链接目标文件");
     println!("  rcl demo.cpp -Fedemo.exe          编译 C++ 子集源文件");
+    println!("  rcl lib.c -dll -export:add -Felib.dll   生成导出 add 的 DLL");
     println!();
     println!("说明: 完全自构建编译器/链接器，不依赖 clang 或任何外部工具。");
     println!("      源码先编译为标准 AMD64 COFF .obj，再由内置链接器合成 x64 PE。");
@@ -226,7 +281,16 @@ fn source_stem(source: &str) -> String {
 }
 
 fn default_exe(parsed: &ParsedArgs) -> String {
-    format!("{}.exe", source_stem(&parsed.sources[0]))
+    let ext = if parsed.build_dll { "dll" } else { "exe" };
+    format!("{}.{}", source_stem(&parsed.sources[0]), ext)
+}
+
+/// 解析 /EXPORT:alias=internal 或 /EXPORT:name，返回 (导出名, 内部符号名)。
+fn parse_export_spec(spec: &str) -> (String, String) {
+    match spec.split_once('=') {
+        Some((alias, internal)) => (alias.to_string(), internal.to_string()),
+        None => (spec.to_string(), spec.to_string()),
+    }
 }
 
 // ---------- 内置极简编译器 / 链接器：不依赖 clang，直接生成 x64 PE ----------
@@ -487,28 +551,29 @@ fn strip_directives(text: &str) -> String {
         .join("\n")
 }
 
-/// 已知 Win32 API 名字集合：这些函数在头文件里声明过时按 IAT 导入处理。
-/// 只收录 rcl 能正确传递参数（<=4 个 GP 寄存器、整数/字符串）的常用函数。
+/// 已知可按 IAT 导入的外部函数集合（Win32 API + 整数类 C 运行库）。
+/// 只收录 rcl 能正确传递参数（<=4 个 GP 寄存器、整数/字符串/指针）的函数；
+/// 浮点形参函数（sqrt/pow 等）不走这里，故不收录。
 fn is_win32_api(name: &str) -> bool {
     matches!(
         name,
-        "MessageBoxA"
-            | "MessageBoxW"
-            | "MessageBox"
-            | "MessageBoxExA"
-            | "MessageBoxExW"
-            | "GetModuleHandleA"
-            | "GetModuleHandleW"
-            | "GetModuleHandle"
-            | "GetStdHandle"
-            | "WriteFile"
-            | "ExitProcess"
-            | "Sleep"
-            | "Beep"
-            | "GetLastError"
-            | "LoadLibraryA"
-            | "LoadLibraryW"
-            | "GetProcAddress"
+        // ---- user32.dll ----
+        "MessageBoxA" | "MessageBoxW" | "MessageBox" | "MessageBoxExA" | "MessageBoxExW"
+        | "MessageBeep" | "GetSystemMetrics" | "GetDesktopWindow" | "GetForegroundWindow"
+        | "GetFocus" | "GetActiveWindow" | "GetKeyState" | "GetAsyncKeyState"
+        // ---- kernel32.dll ----
+        | "GetModuleHandleA" | "GetModuleHandleW" | "GetModuleHandle"
+        | "GetStdHandle" | "WriteFile" | "ExitProcess" | "Sleep" | "Beep"
+        | "GetLastError" | "LoadLibraryA" | "LoadLibraryW" | "GetProcAddress"
+        | "GetTickCount" | "GetCurrentProcessId" | "GetCurrentThreadId"
+        | "GetACP" | "GetConsoleMode" | "SetConsoleMode" | "FlushConsoleInputBuffer"
+        // ---- advapi32.dll ----
+        | "GetCurrentProcess" | "GetUserNameA" | "GetUserNameW"
+        // ---- msvcrt.dll：整数/字符串类 C 运行库 ----
+        | "abs" | "labs" | "atoi" | "atol" | "atoi64" | "rand" | "srand"
+        | "toupper" | "tolower" | "isalpha" | "isdigit" | "isalnum" | "isspace"
+        | "strcmp" | "stricmp" | "strncmp" | "strchr" | "strrchr"
+        | "time" | "clock" | "difftime" | "exit"
     )
 }
 
@@ -572,6 +637,19 @@ fn preprocess_text(
     let mut out = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
+        // @dllimport <dll 文件名> <符号...>：声明自定义 DLL 导入，不注入源码。
+        if let Some(rest) = trimmed.strip_prefix("@dllimport") {
+            let parts: Vec<&str> = rest
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() >= 2 {
+                let dll = parts[0].to_string();
+                let syms: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                register_dll_import(&dll, &syms);
+            }
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("#include") {
             let rest = rest.trim();
             let (name, quoted) = if let Some(inner) = rest
@@ -5496,12 +5574,15 @@ fn compile_body_for_test(body: &str, out: &mut Vec<u8>) -> Result<i32, String> {
     Ok(value)
 }
 
-/// 链接结果：.text 内容、.idata 导入表内容、入口在 .text 内的偏移。
+/// 链接结果：.text 内容、.idata 导入表内容、.edata 导出表内容、入口在 .text 内的偏移。
 struct LinkResult {
     code: Vec<u8>,
     idata: Vec<u8>,
+    edata: Vec<u8>,     // DLL 导出表；EXE 为空
     entry: usize,
     import_size: usize, // IMPORT_DESCRIPTOR 数组字节数（含 null 结尾）
+    export_size: usize, // .edata 字节数；EXE 为 0
+    is_dll: bool,
 }
 
 /// crt0 启动桩（放在 .text 偏移 0）：
@@ -5516,17 +5597,39 @@ const CRT0: [u8; 14] = [
 const CRT0_CALL_IMM: usize = 5; // call rel32 的立即数在 CRT0 中的偏移（E8 在索引 4）
 const TEXT_RVA: u32 = 0x1000;
 
-/// 导入符号所属的 DLL。
-fn import_dll(symbol: &str) -> &'static str {
-    let name = symbol.strip_prefix("__imp_").unwrap_or(symbol);
+/// DllMain 桩（放在 .text 偏移 0）：mov eax, 1; ret —— 永远返回 TRUE。
+/// Windows 加载器以 (hinstDLL, fdwReason, lpvReserved) 调用它，x64 下无需清理参数。
+const DLLMAIN: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+
+/// 导入符号所属的 DLL（内置系统库白名单）。
+fn builtin_import_dll(name: &str) -> &'static str {
     match name {
+        // kernel32.dll
         "ExitProcess" | "GetStdHandle" | "WriteFile" | "GetLastError" | "Sleep"
         | "Beep" | "LoadLibraryA" | "LoadLibraryW" | "GetProcAddress"
-        | "GetModuleHandleA" | "GetModuleHandleW" | "GetModuleHandle" => "kernel32.dll",
+        | "GetModuleHandleA" | "GetModuleHandleW" | "GetModuleHandle"
+        | "GetTickCount" | "GetCurrentProcessId" | "GetCurrentThreadId"
+        | "GetACP" | "GetConsoleMode" | "SetConsoleMode" | "FlushConsoleInputBuffer"
+            => "kernel32.dll",
+        // user32.dll
         "MessageBoxA" | "MessageBoxW" | "MessageBox" | "MessageBoxExA"
-        | "MessageBoxExW" => "user32.dll",
+        | "MessageBoxExW" | "MessageBeep" | "GetSystemMetrics" | "GetDesktopWindow"
+        | "GetForegroundWindow" | "GetFocus" | "GetActiveWindow" | "GetKeyState"
+        | "GetAsyncKeyState" => "user32.dll",
+        // advapi32.dll
+        "GetCurrentProcess" | "GetUserNameA" | "GetUserNameW" => "advapi32.dll",
+        // 其余（C 运行库整数/字符串函数）默认 msvcrt.dll
         _ => "msvcrt.dll",
     }
+}
+
+/// 导入符号所属的 DLL：优先 @dllimport 声明，其次内置白名单。
+fn import_dll(symbol: &str) -> String {
+    let name = symbol.strip_prefix("__imp_").unwrap_or(symbol);
+    if let Some(dll) = symbol_dll(name) {
+        return dll;
+    }
+    builtin_import_dll(name).to_string()
 }
 
 /// 构造 PE 导入表（.idata）。返回 (idata 字节, IAT 槽 RVA 表, 描述符数组大小)。
@@ -5539,7 +5642,7 @@ fn build_import_table(
     let mut dlls: Vec<String> = Vec::new();
     let mut by_dll: HashMap<String, Vec<String>> = HashMap::new();
     for sym in imports {
-        let dll = import_dll(sym).to_string();
+        let dll = import_dll(sym);
         if !by_dll.contains_key(&dll) {
             dlls.push(dll.clone());
         }
@@ -5613,8 +5716,59 @@ fn build_import_table(
     (idata, iat_slots, n_desc * 20)
 }
 
-/// 把多个 COFF 对象链接为最终代码：crt0 在最前，回填代码与 IAT 重定位，生成导入表。
-fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
+/// 构造 PE 导出表（.edata）。
+/// 布局：IMAGE_EXPORT_DIRECTORY(40) + EAT(u32[n]) + ENT(u32[n]) + Ordinals(u16[n])
+///       + 导出名字符串 + DLL 名字符串。所有 RVA 相对 ImageBase。
+fn build_export_table(exports: &[(String, u32)], dll_name: &str, edata_rva: u32) -> Vec<u8> {
+    let n = exports.len();
+    let dir_size = 40usize;
+    let eat_off = dir_size;
+    let ent_off = eat_off + n * 4;
+    let ord_off = ent_off + n * 4;
+    let strings_off = ord_off + n * 2;
+
+    let mut name_str_off = Vec::with_capacity(n);
+    let mut cursor = strings_off;
+    for (name, _) in exports {
+        name_str_off.push(cursor);
+        cursor += name.len() + 1;
+    }
+    let dll_name_off = cursor;
+    cursor += dll_name.len() + 1;
+
+    let mut edata = vec![0u8; cursor];
+    // IMAGE_EXPORT_DIRECTORY
+    write_u32(&mut edata, 0, 0); // Characteristics
+    write_u32(&mut edata, 4, 0); // TimeDateStamp
+    write_u16(&mut edata, 8, 0); // MajorVersion
+    write_u16(&mut edata, 10, 0); // MinorVersion
+    write_u32(&mut edata, 12, edata_rva + dll_name_off as u32); // Name
+    write_u32(&mut edata, 16, 1); // Base (起始序号)
+    write_u32(&mut edata, 20, n as u32); // NumberOfFunctions
+    write_u32(&mut edata, 24, n as u32); // NumberOfNames
+    write_u32(&mut edata, 28, edata_rva + eat_off as u32); // AddressOfFunctions
+    write_u32(&mut edata, 32, edata_rva + ent_off as u32); // AddressOfNames
+    write_u32(&mut edata, 36, edata_rva + ord_off as u32); // AddressOfNameOrdinals
+
+    for (i, (name, func_rva)) in exports.iter().enumerate() {
+        write_u32(&mut edata, eat_off + i * 4, *func_rva);
+        write_u32(&mut edata, ent_off + i * 4, edata_rva + name_str_off[i] as u32);
+        write_u16(&mut edata, ord_off + i * 2, i as u16);
+        let p = name_str_off[i];
+        edata[p..p + name.len()].copy_from_slice(name.as_bytes());
+    }
+    edata[dll_name_off..dll_name_off + dll_name.len()].copy_from_slice(dll_name.as_bytes());
+    edata
+}
+
+/// 把多个 COFF 对象链接为最终代码：前缀桩（crt0 或 DllMain）在最前，
+/// 回填代码与 IAT 重定位，生成导入表；DLL 模式额外生成导出表。
+fn link_objects(
+    objects: &[CoffObject],
+    is_dll: bool,
+    exports: &[String],
+    dll_name: &str,
+) -> Result<LinkResult, String> {
     // 1. 收集已定义符号并查重。
     let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
     for (i, obj) in objects.iter().enumerate() {
@@ -5627,10 +5781,15 @@ fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
             }
         }
     }
-    let (main_obj, main_value) = definitions
-        .get("main")
-        .ok_or_else(|| "链接输入里没有定义 main 函数".to_string())?;
-    let main_offset_in_objects = bases_offset(objects, *main_obj) + *main_value;
+    // EXE 必须有 main；DLL 由 DllMain 桩作入口，不强制 main。
+    let main_offset_in_objects = if is_dll {
+        None
+    } else {
+        let (main_obj, main_value) = definitions
+            .get("main")
+            .ok_or_else(|| "链接输入里没有定义 main 函数".to_string())?;
+        Some(bases_offset(objects, *main_obj) + *main_value)
+    };
 
     // 2. 收集导入符号（__imp_ 未定义符号），去重排序以保证布局稳定。
     let mut imports: Vec<String> = Vec::new();
@@ -5643,10 +5802,14 @@ fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
     }
     imports.sort();
 
-    // 3. 拼接：crt0 + 各对象 .text。
+    // 3. 拼接：前缀桩（crt0 或 DllMain）+ 各对象 .text。
     let mut code = Vec::new();
-    code.extend_from_slice(&CRT0);
-    let crt0_len = code.len();
+    if is_dll {
+        code.extend_from_slice(&DLLMAIN);
+    } else {
+        code.extend_from_slice(&CRT0);
+    }
+    let prefix_len = code.len();
     let mut bases = vec![0usize; objects.len()];
     for (i, obj) in objects.iter().enumerate() {
         bases[i] = code.len();
@@ -5657,10 +5820,12 @@ fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
     let idata_rva = TEXT_RVA + align_up(code.len(), 0x1000) as u32;
     let (idata, iat_slots, import_size) = build_import_table(&imports, idata_rva);
 
-    // 5. 回填 crt0 的 call main。
-    let main_target = crt0_len + main_offset_in_objects;
-    let call_disp = main_target as i64 - (CRT0_CALL_IMM + 4) as i64;
-    code[CRT0_CALL_IMM..CRT0_CALL_IMM + 4].copy_from_slice(&(call_disp as i32).to_le_bytes());
+    // 5. 回填 crt0 的 call main（DLL 模式跳过）。
+    if let Some(main_offset) = main_offset_in_objects {
+        let main_target = prefix_len + main_offset;
+        let call_disp = main_target as i64 - (CRT0_CALL_IMM + 4) as i64;
+        code[CRT0_CALL_IMM..CRT0_CALL_IMM + 4].copy_from_slice(&(call_disp as i32).to_le_bytes());
+    }
 
     // 6. 回填各对象重定位。
     for (i, obj) in objects.iter().enumerate() {
@@ -5686,11 +5851,33 @@ fn link_objects(objects: &[CoffObject]) -> Result<LinkResult, String> {
         }
     }
 
+    // 7. DLL 模式：把 /EXPORT 名字解析为函数 RVA，构造 .edata 导出表。
+    let (edata, export_size) = if is_dll {
+        let mut resolved: Vec<(String, u32)> = Vec::new();
+        for spec in exports {
+            let (alias, internal) = parse_export_spec(spec);
+            let (obj_idx, value) = definitions.get(&internal).ok_or_else(|| {
+                format!("/EXPORT:{spec} 找不到内部符号 {internal}（注意 C++ 改编名）")
+            })?;
+            let func_rva = TEXT_RVA + (bases[*obj_idx] + *value) as u32;
+            resolved.push((alias, func_rva));
+        }
+        let edata_rva = idata_rva + align_up(idata.len(), 0x1000) as u32;
+        let table = build_export_table(&resolved, dll_name, edata_rva);
+        let size = table.len();
+        (table, size)
+    } else {
+        (Vec::new(), 0)
+    };
+
     Ok(LinkResult {
         code,
         idata,
-        entry: 0, // crt0 在 .text 偏移 0
+        edata,
+        entry: 0, // 前缀桩在 .text 偏移 0
         import_size,
+        export_size,
+        is_dll,
     })
 }
 
@@ -5699,8 +5886,8 @@ fn bases_offset(objects: &[CoffObject], idx: usize) -> usize {
     objects[..idx].iter().map(|o| o.text.len()).sum()
 }
 
-/// 生成一个 Windows x64 控制台 PE：两个段 .text（代码+数据）和 .idata（导入表）。
-/// 若没有导入函数，.idata 段仍存在但描述符为空；数据目录的 Import 项指向它。
+/// 生成一个 Windows x64 PE：段 .text（代码+数据）、.idata（导入表），
+/// DLL 模式额外追加 .edata（导出表）。数据目录 [0]=Export、[1]=Import。
 fn build_pe(result: &LinkResult) -> Vec<u8> {
     const FILE_ALIGN: usize = 0x200;
     const SECTION_ALIGN: usize = 0x1000;
@@ -5710,14 +5897,31 @@ fn build_pe(result: &LinkResult) -> Vec<u8> {
 
     let code = &result.code;
     let idata = &result.idata;
+    let edata = &result.edata;
     let idata_rva = TEXT_RVA + align_up(code.len(), SECTION_ALIGN) as u32;
+    let edata_rva = idata_rva + align_up(idata.len(), SECTION_ALIGN) as u32;
 
     let text_raw = align_up(code.len(), FILE_ALIGN);
     let idata_raw = align_up(idata.len(), FILE_ALIGN);
+    let edata_raw = if result.is_dll {
+        align_up(edata.len(), FILE_ALIGN)
+    } else {
+        0
+    };
     let text_ptr = HEADERS;
     let idata_ptr = text_ptr + text_raw;
-    let total_size = idata_ptr + idata_raw;
-    let image_size = idata_rva as usize + align_up(idata.len(), SECTION_ALIGN);
+    let edata_ptr = idata_ptr + idata_raw;
+    let total_size = if result.is_dll {
+        edata_ptr + edata_raw
+    } else {
+        idata_ptr + idata_raw
+    };
+    let image_size = if result.is_dll {
+        edata_rva as usize + align_up(edata.len(), SECTION_ALIGN)
+    } else {
+        idata_rva as usize + align_up(idata.len(), SECTION_ALIGN)
+    };
+    let num_sections: u16 = if result.is_dll { 3 } else { 2 };
 
     let mut image = vec![0u8; total_size];
 
@@ -5728,9 +5932,14 @@ fn build_pe(result: &LinkResult) -> Vec<u8> {
     image[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
     let coff = PE_OFFSET + 4;
     write_u16(&mut image, coff, 0x8664); // Machine: AMD64
-    write_u16(&mut image, coff + 2, 2); // NumberOfSections
+    write_u16(&mut image, coff + 2, num_sections);
     write_u16(&mut image, coff + 16, OPTIONAL_SIZE as u16);
-    write_u16(&mut image, coff + 18, 0x0022); // EXE + LARGE_ADDRESS_AWARE
+    let characteristics: u16 = if result.is_dll {
+        0x2022 // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+    } else {
+        0x0022
+    };
+    write_u16(&mut image, coff + 18, characteristics);
 
     let opt = coff + 20;
     write_u16(&mut image, opt, 0x020B); // PE32+
@@ -5753,8 +5962,12 @@ fn build_pe(result: &LinkResult) -> Vec<u8> {
     write_u64(&mut image, opt + 96, 0x1000); // SizeOfHeapCommit
     write_u32(&mut image, opt + 108, 16); // NumberOfRvaAndSizes
 
-    // 数据目录 [1] = Import Table
+    // 数据目录 [0] = Export Table（DLL），[1] = Import Table
     let dirs = opt + 112;
+    if result.is_dll {
+        write_u32(&mut image, dirs, edata_rva);
+        write_u32(&mut image, dirs + 4, result.export_size as u32);
+    }
     write_u32(&mut image, dirs + 8, idata_rva);
     write_u32(&mut image, dirs + 12, result.import_size as u32);
 
@@ -5775,9 +5988,22 @@ fn build_pe(result: &LinkResult) -> Vec<u8> {
     write_u32(&mut image, s2 + 16, idata_raw as u32);
     write_u32(&mut image, s2 + 20, idata_ptr as u32);
     write_u32(&mut image, s2 + 36, 0x40000040); // INITIALIZED_DATA | READ
+    // .edata（仅 DLL）
+    if result.is_dll {
+        let s3 = sections + 80;
+        image[s3..s3 + 8].copy_from_slice(b".edata\0\0");
+        write_u32(&mut image, s3 + 8, edata.len() as u32);
+        write_u32(&mut image, s3 + 12, edata_rva);
+        write_u32(&mut image, s3 + 16, edata_raw as u32);
+        write_u32(&mut image, s3 + 20, edata_ptr as u32);
+        write_u32(&mut image, s3 + 36, 0x40000040); // INITIALIZED_DATA | READ
+    }
 
     image[text_ptr..text_ptr + code.len()].copy_from_slice(code);
     image[idata_ptr..idata_ptr + idata.len()].copy_from_slice(idata);
+    if result.is_dll {
+        image[edata_ptr..edata_ptr + edata.len()].copy_from_slice(edata);
+    }
     image
 }
 
@@ -5866,15 +6092,27 @@ fn execute(parsed: &ParsedArgs) -> Result<ExitCode, String> {
     }
 
     // 链接所有对象并写出 PE。
-    let result = link_objects(&objects)?;
-    let image = build_pe(&result);
     let exe = fe_value(parsed).unwrap_or_else(|| default_exe(parsed));
+    let dll_name = Path::new(&exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rcl.dll")
+        .to_string();
+    let result = link_objects(&objects, parsed.build_dll, &parsed.exports, &dll_name)?;
+    let image = build_pe(&result);
     fs::write(&exe, image).map_err(|e| format!("写入 {exe} 失败: {e}"))?;
+    let kind = if parsed.build_dll { "DLL" } else { "EXE" };
+    let sections = if parsed.build_dll { 3 } else { 2 };
     println!(
-        "[rcl] 已生成 {exe}（链接 {} 个目标文件，入口 RVA 0x{:X}，{} 个段）",
+        "[rcl] 已生成 {kind} {exe}（链接 {} 个目标文件，入口 RVA 0x{:X}，{} 个段{}）",
         objects.len(),
         TEXT_RVA + result.entry as u32,
-        2
+        sections,
+        if parsed.build_dll {
+            format!("，导出 {} 个函数", parsed.exports.len())
+        } else {
+            String::new()
+        }
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -5919,6 +6157,11 @@ mod tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    // 既有测试都以 EXE 模式链接；这里统一适配新增的 DLL 参数。
+    fn link_exe(objects: &[CoffObject]) -> Result<LinkResult, String> {
+        link_objects(objects, false, &[], "rcl.dll")
     }
 
     #[test]
@@ -6163,7 +6406,7 @@ mod tests {
             .symbols
             .iter()
             .any(|s| s.name == "add" && s.section == 1));
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert_eq!(result.entry, 0, "crt0 位于 .text 偏移 0");
         assert_eq!(&result.code[0..4], &[0x48, 0x83, 0xEC, 0x28]); // crt0 sub rsp
         assert_eq!(result.code[4], 0xE8); // crt0 call main
@@ -6231,7 +6474,7 @@ mod tests {
         // 模拟真实磁盘往返：写出 .obj 再读回。
         let a = read_coff_object(&write_coff_object(&a)).unwrap();
         let b = read_coff_object(&write_coff_object(&b)).unwrap();
-        let result = link_objects(&[a, b]).unwrap();
+        let result = link_exe(&[a, b]).unwrap();
         assert_eq!(result.entry, 0);
         let code = &result.code;
         let call_pos = code.iter().position(|&byte| byte == 0xE8).unwrap();
@@ -6250,7 +6493,7 @@ mod tests {
         let funcs = func_map(&src);
         let obj = compile_object(&src, &funcs, false).unwrap();
         assert!(
-            link_objects(&[obj.clone(), obj.clone()]).is_err(),
+            link_exe(&[obj.clone(), obj.clone()]).is_err(),
             "重复定义应报错"
         );
 
@@ -6260,7 +6503,7 @@ mod tests {
             symbol: "missing".to_string(),
             kind: RelocKind::Code,
         });
-        assert!(link_objects(&[bad]).is_err(), "未解析符号应报错");
+        assert!(link_exe(&[bad]).is_err(), "未解析符号应报错");
     }
 
     #[test]
@@ -6268,8 +6511,11 @@ mod tests {
         let result = LinkResult {
             code: vec![0xB8, 0x2A, 0, 0, 0, 0xC3],
             idata: Vec::new(),
+            edata: Vec::new(),
             entry: 0,
             import_size: 0,
+            export_size: 0,
+            is_dll: false,
         };
         let image = build_pe(&result);
         assert_eq!(&image[0..2], b"MZ");
@@ -6299,7 +6545,7 @@ mod tests {
             .windows(3)
             .any(|w| w == b"hi\0"));
 
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         // 导入表中有 msvcrt.dll 与 puts。
         assert!(result
             .idata
@@ -6344,7 +6590,7 @@ mod tests {
             );
         }
         assert!(obj.text.windows(3).any(|w| w == b"n=%"));
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert!(result.idata.windows(6).any(|w| w == b"printf"));
         assert!(result.idata.windows(6).any(|w| w == b"strlen"));
         // lea rdx,[rip+disp32] 用于第二个实参（strlen 结果来自 eax，经 edx 传入）
@@ -6384,7 +6630,7 @@ mod tests {
         );
         assert!(obj.text.windows(5).any(|w| w == b"hello"));
         assert!(obj.text.windows(5).any(|w| w == b"title"));
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert!(result.idata.windows(10).any(|w| w == b"user32.dll"));
         assert!(result.idata.windows(11).any(|w| w == b"MessageBoxA"));
     }
@@ -6418,7 +6664,7 @@ mod tests {
             .windows(4)
             .any(|w| w == [0x48, 0x8D, 0x54, 0x24]));
 
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert!(result.idata.windows(5).any(|w| w == b"scanf"));
     }
 
@@ -6495,7 +6741,7 @@ mod tests {
         assert!(obj.symbols.iter().any(|s| s.name == "main" && s.section == 1));
         // 同文件调用应在对象内直接回填，不产生跨对象重定位。
         assert!(obj.relocs.is_empty(), "重载均在本文件定义，调用应直接回填");
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert_eq!(result.entry, 0);
     }
 
@@ -6551,7 +6797,7 @@ mod tests {
             .iter()
             .any(|s| s.name == "?add@Box@@QEAAHH@Z" && s.section == 1));
         assert!(obj.relocs.is_empty(), "同文件对象调用应直接回填");
-        let result = link_objects(&[obj]).unwrap();
+        let result = link_exe(&[obj]).unwrap();
         assert_eq!(result.entry, 0);
     }
 
@@ -6610,5 +6856,85 @@ mod tests {
             obj.text.windows(3).any(|w| w == [0x6B, 0xC9, 0x03]),
             "二维 [2][3] 应生成 imul ecx, 3（行优先 stride）"
         );
+    }
+
+    #[test]
+    fn parses_dll_and_export_options() {
+        let parsed = parse_args(&v(&[
+            "/dll",
+            "/export:add",
+            "/export:MyAdd=add",
+            "lib.c",
+            "-Femylib.dll",
+        ]))
+        .unwrap();
+        assert!(parsed.build_dll);
+        assert_eq!(parsed.exports, vec!["add", "MyAdd=add"]);
+        assert_eq!(fe_value(&parsed), Some("mylib.dll".to_string()));
+        assert_eq!(default_exe(&parsed), "lib.dll");
+        assert_eq!(parse_export_spec("add"), ("add".to_string(), "add".to_string()));
+        assert_eq!(
+            parse_export_spec("MyAdd=add"),
+            ("MyAdd".to_string(), "add".to_string())
+        );
+    }
+
+    #[test]
+    fn links_dll_with_export_table() {
+        let src = strip_comments(
+            "int add(int a, int b){ return a + b; } int main(void){ return 0; }",
+        );
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs, false).unwrap();
+        let exports = vec!["add".to_string(), "MyAdd=add".to_string()];
+        let result = link_objects(&[obj], true, &exports, "mylib.dll").unwrap();
+
+        assert!(result.is_dll);
+        assert!(result.export_size > 40);
+        // 前缀是 DllMain 桩 mov eax,1; ret
+        assert_eq!(&result.code[..6], &DLLMAIN);
+        // .edata 含导出名与 DLL 名
+        let edata = &result.edata;
+        assert!(edata.windows(3).any(|w| w == b"add"));
+        assert!(edata.windows(9).any(|w| w == b"mylib.dll"));
+        assert_eq!(read_u32(edata, 20), 2); // NumberOfFunctions
+        assert_eq!(read_u32(edata, 24), 2); // NumberOfNames
+
+        let image = build_pe(&result);
+        let coff = 0x84;
+        assert_eq!(read_u16(&image, coff + 2), 3); // 三个段
+        assert_eq!(read_u16(&image, coff + 18) & 0x2000, 0x2000); // IMAGE_FILE_DLL
+        let opt = coff + 20;
+        let dirs = opt + 112;
+        assert!(read_u32(&image, dirs) > 0); // Export RVA 非零
+        assert!(read_u32(&image, dirs + 4) > 0); // Export Size 非零
+        assert!(image.windows(6).any(|w| w == b".edata"));
+    }
+
+    #[test]
+    fn dllimport_declaration_routes_to_custom_dll() {
+        let header = "@dllimport mylib.dll add mul square\nint add(int a, int b);\n";
+        let mut decls = LibcTable::new();
+        let mut seen = HashSet::new();
+        let _ = preprocess_text(header, Path::new("."), &[], &mut seen, &mut decls).unwrap();
+        assert_eq!(declared_libc("add"), Some(LibcKind::Win32));
+        assert_eq!(import_dll("__imp_add"), "mylib.dll");
+        assert_eq!(import_dll("__imp_mul"), "mylib.dll");
+        // 未声明的仍走默认库
+        assert_eq!(import_dll("__imp_puts"), "msvcrt.dll");
+    }
+
+    #[test]
+    fn dll_needs_no_main_but_export_must_exist() {
+        let src = strip_comments("int square(int x){ return x * x; }");
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs, false).unwrap();
+        // 无 main 也能链接成 DLL
+        assert!(link_objects(&[obj.clone()], true, &["square".to_string()], "m.lib").is_ok());
+        // 导出名不存在要报错
+        match link_objects(&[obj], true, &["missing".to_string()], "m.lib") {
+            Err(err) => assert!(err.contains("missing")),
+            Ok(_) => panic!("不存在的导出名应报错"),
+        }
     }
 }
