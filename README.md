@@ -312,7 +312,22 @@ build/
 
 ## 7. MSVC 风格安装器
 
-`setup.exe` 是一个**单文件、零依赖**的安装器（纯 Rust 编写，`rcl.exe` + 头文件 + 样例 + 文档全部嵌入自身），提供和 MSVC 类似的安装体验：
+发布包里有两个安装器，都是**单文件、零依赖**（纯 Rust 编写，`rcl.exe` + 头文件 + 样例 + 文档全部嵌入自身）：
+
+| 文件 | 界面 | 说明 |
+|---|---|---|
+| `rcl-installer.exe` | **图形界面**（推荐） | 仿 Visual Studio Installer：**已安装 / 可用** 两个标签页、产品卡片、**修改 / 启动 / 更多** 按钮、开发人员新闻侧栏、深色主题。 |
+| `setup.exe` | 命令行 | MSVC 风格静默安装，适合脚本 / CI。 |
+
+### 图形界面安装器
+
+双击 `rcl-installer.exe`：
+
+- **已安装** 标签页：检测注册表里的 RCL 安装，显示版本与安装目录；`修改` 重新安装修复，`启动` 打开 `RCL Developer Command Prompt`，`更多` 菜单含卸载 / 打开安装目录 / 查看发行说明。
+- **可用** 标签页：显示可安装的稳定版，`安装` 一键装到默认目录。
+- 点击「发行说明」或新闻条目会在浏览器打开 GitHub releases。
+
+### 命令行安装器
 
 ```powershell
 # 默认安装到 %LOCALAPPDATA%\Programs\RCL
@@ -343,6 +358,8 @@ build/
 
 它会设置 `RCL_HOME` / `INCLUDE` / `PATH`；开始菜单快捷方式就是 `cmd /k rclvars.bat x64`。新开的终端会自动从用户 PATH 找到 `rcl`，无需手动初始化。
 
+两个安装器共用 `lib.rs` 里的安装逻辑，注册表读写走**原生 Win32 API**（`advapi32`），不依赖 PowerShell 子进程——所以图形界面在受限环境里也能正常安装。开始菜单项是一个 `.bat` 启动器，同样避免 COM 依赖。
+
 > **重要**：请在 **PowerShell / cmd** 中运行 `setup.exe`。Git Bash 会把 `/help`、`/quiet` 这类斜杠参数改写成路径（如 `.../PortableGit/help`）。统一用短横线形式 `-help` / `-quiet` / `-install` 也可以避开；安装器对改写的路径有检测并会拒绝执行。
 
 构建安装器（需先构建编译器）：
@@ -350,7 +367,8 @@ build/
 ```bash
 cargo build --release
 cd installer && cargo build --release
-# 产物：installer/target/release/rcl-setup.exe
+# 产物：installer/target/release/rcl-setup.exe（命令行）
+#       installer/target/release/rcl-installer.exe（图形界面）
 ```
 
 ---
@@ -382,8 +400,11 @@ rcl/
 │   └── uselib.c         # 用 @dllimport 调用 mylib.dll，退出码 128
 ├── .vscode/             # VS Code 集成：tasks.json / launch.json / c_cpp_properties.json
 ├── installer/           # 单文件安装器（build.rs 嵌入全部发布文件）
-│   ├── build.rs         # 从 include/ examples/ .vscode/ 文档 + rcl.exe  harvest payload
-│   └── src/main.rs      # setup.exe：安装 / PATH / 注册表 / 快捷方式 / 卸载
+│   ├── build.rs         # 从 include/ examples/ .vscode/ 文档 + rcl.exe harvest payload
+│   └── src/
+│       ├── lib.rs       # 共用安装逻辑：原生注册表 PATH/RCL_HOME/卸载项/开始菜单
+│       ├── main.rs      # setup.exe 命令行前端
+│       └── bin/gui.rs   # rcl-installer.exe 图形界面（Win32 GDI 自绘）
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态
 ├── Cargo.toml

@@ -5,4 +5,16 @@ edition = "2021"
 description = "Self-contained MSVC-style installer for the RCL C/C++ compiler"
 build = "build.rs"
 
+[lib]
+name = "rcl_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rcl-setup"
+path = "src/main.rs"
+
+[[bin]]
+name = "rcl-installer"
+path = "src/bin/gui.rs"
+
 [dependencies]
