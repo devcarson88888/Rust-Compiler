@@ -154,6 +154,7 @@ source.c
 9. C++ 子集：`examples/cppdemo.cpp` 用 `.cpp` + `bool`/重载/对象实例 `m.twice(4)`/`this->value`/`static` 方法 `StaticMath::twice(4)` → 退出码 94 = 5+6+8+30+8+30+7（✅ 已验证）；非静态方法用 `Class::method()` 报错退出码 1；跨文件 `cpp_main.cpp`+`cpp_math.cpp` 按静态成员改编名链接 → 退出码 37 = 25+12。另修复表达式临时槽：同层顺序运算复用同一槽，长连加不再耗尽槽位。
 10. 语法补全：`examples/allfeatures.c` 综合数组/取模/`&&`/三元/`switch`/复合赋值 → 退出码 81（✅ 已验证）。逐项验证：`17%5`=2、`1<<4`=16、`6&3`=2、`~0+1`=0、`!0`=1、比较与逻辑 13 项、短路副作用（`0 && five()` 右侧不执行）、自增自减/复合赋值 14 项、`do/while` 与 `break/continue` 7 项、`switch/case/default` 6 项、三元含嵌套 6 项、数组读写 5 项，全部正确。`cargo test` 32 项全过。
 11. 六项此前不支持的语法（✅ 已验证）：逗号表达式 `1,2,5`=5、`a,b`=2；递归 `fact(5)`=120、`fib(10)`=55；`goto` 后向循环=5、前向跳过=1；指针 `*p=9`、重指向、解引用读写；浮点 `1.5+2.25`=3.75、`double` 函数 `first/second/sum` 形参顺序正确、`printf("%f")` 三个浮点实参正确；多维数组 `int a[2][3]` 与 `int a[2][2][2]` 行优先读写正确。`examples/allfeatures2.c` 综合六项 → 退出码 149。`cargo test` 38 项全过。
+12. Win32 窗口 + 混合语言链接（✅ 已验证）：`include/windows.h` 声明的 Win32 API 生成 IAT 导入，`MessageBoxA` → `user32.dll`，`GetModuleHandle*` → `kernel32.dll`。`examples/window.c`（C 侧 `main`）+ `examples/window.cpp`（C++ 侧 `static` 成员弹窗）一次编译链接成一个 exe（链接 2 个目标文件）：C 调用 C++ 改编名靠链接器全局函数表解析，无需 `extern "C"`。运行后弹出真实 Win32 对话框（标题 `RCL Window`，正文 `Hello from RCL C++ + C!`，信息图标 + 确定按钮），PE 导入表含 `user32.dll`/`MessageBoxA`。`cargo test` 40 项全过。
 
 ---
 

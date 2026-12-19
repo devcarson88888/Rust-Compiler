@@ -178,6 +178,26 @@ rcl.exe examples/cppdemo.cpp -Fecppdemo.exe
 
 **暂不支持**：构造函数 / 析构函数、继承、虚函数、多字段数组、模板、异常、引用语义、`iostream` / STL。这些属于后续阶段（见 `ROADMAP.md` 阶段 I/J）。
 
+### Windows 窗口 + C/C++ 混合链接（`.c` + `.cpp`）
+
+一次编译同时传 `.c` 和 `.cpp`，会各编译一次再链接成**一个 exe**，C 调用 C++ 函数靠链接器全局函数表解析改编名，无需 `extern "C"`。
+
+`#include <windows.h>` 提供最小 Win32 声明（rcl 自带）。凡在该头文件里声明过的下列 API 会生成 **IAT 导入**（按名字自动选 `user32.dll` / `kernel32.dll`）：
+
+- `MessageBoxA` / `MessageBoxW` / `MessageBoxExA` / `MessageBoxExW`（字符串字面量或整数实参，最多 4 个）
+- `GetModuleHandleA/W`、`GetStdHandle`、`WriteFile`、`ExitProcess`、`Sleep`、`Beep`、`GetLastError`、`LoadLibraryA/W`、`GetProcAddress`
+
+综合样例 `examples/window.c` + `examples/window.cpp`：`window.c` 提供 `main` 并调用 C++ 侧 `show_window()`，`window.cpp` 用 `static` 成员函数弹窗，弹出真实的 Win32 对话框（标题 `RCL Window`，正文 `Hello from RCL C++ + C!`）：
+
+```powershell
+rcl.exe -nologo -I include examples/window.c examples/window.cpp -Fewindow.exe
+.\examples\window.exe
+```
+
+生成的 PE 导入表含 `user32.dll` 与 `MessageBoxA`；窗口是模态对话框，点“确定”后进程退出。
+
+> 限制：rcl 目前没有函数指针 / `struct` 布局 / 全局变量，所以窗口用 `MessageBoxA`（系统自带窗口类）实现，而不是 `CreateWindowEx` + `WndProc` 自绘窗口。
+
 ---
 
 ## 5. make all — 编译全部 C / C++ 样例
@@ -244,13 +264,16 @@ rcl/
 ├── src/main.rs          # 编译器 + 链接器全部逻辑（词法/语法/后端/COFF/PE）
 ├── include/             # mingw-w64 公共领域头文件 + 许可证
 │   ├── stdio.h
+│   ├── windows.h        # 最小 Win32 声明（MessageBoxA 等）→ IAT 导入
 │   └── ...
 ├── examples/
 │   ├── hello.c          # 最小 Hello World (C)，VS Code 构建演示，退出码 0
 │   ├── guessnumber.c    # 猜数字示例 (C)
 │   ├── allfeatures.c    # C 语法综合示例，退出码 81
 │   ├── allfeatures2.c   # 逗号/递归/goto/指针/浮点/多维数组，退出码 149
-│   └── cppdemo.cpp      # 对象/this/static 示例 (C++)
+│   ├── cppdemo.cpp      # 对象/this/static 示例 (C++)
+│   ├── window.c         # 混合语言窗口示例：C 侧 main（C 用 1 次）
+│   └── window.cpp       # 混合语言窗口示例：C++ 侧弹窗（C++ 用 1 次）
 ├── .vscode/             # VS Code 集成：tasks.json / launch.json / c_cpp_properties.json
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态

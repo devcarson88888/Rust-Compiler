@@ -16,6 +16,7 @@ enum LibcKind {
     Scanf,     // scanf
     Length,    // strlen
     Generic,   // 只在头文件里声明、由链接器解析的外部函数
+    Win32,     // 头文件声明的 Win32 API：GP 寄存器传参（支持字符串），IAT 间接调用
 }
 
 type LibcTable = HashMap<String, LibcKind>;
@@ -486,6 +487,31 @@ fn strip_directives(text: &str) -> String {
         .join("\n")
 }
 
+/// 已知 Win32 API 名字集合：这些函数在头文件里声明过时按 IAT 导入处理。
+/// 只收录 rcl 能正确传递参数（<=4 个 GP 寄存器、整数/字符串）的常用函数。
+fn is_win32_api(name: &str) -> bool {
+    matches!(
+        name,
+        "MessageBoxA"
+            | "MessageBoxW"
+            | "MessageBox"
+            | "MessageBoxExA"
+            | "MessageBoxExW"
+            | "GetModuleHandleA"
+            | "GetModuleHandleW"
+            | "GetModuleHandle"
+            | "GetStdHandle"
+            | "WriteFile"
+            | "ExitProcess"
+            | "Sleep"
+            | "Beep"
+            | "GetLastError"
+            | "LoadLibraryA"
+            | "LoadLibraryW"
+            | "GetProcAddress"
+    )
+}
+
 /// 从头文件声明里收集库函数。支持 `int puts(const char*);`、
 /// `int printf(const char*, ...);` 这类 MSVC 风格原型。
 fn parse_libc_declarations(text: &str) -> LibcTable {
@@ -518,6 +544,9 @@ fn parse_libc_declarations(text: &str) -> LibcTable {
             } else {
                 LibcKind::Printf
             }
+        } else if is_win32_api(name) {
+            // Win32 API 仍要求头文件里有原型：只有被声明过才会登记为导入函数。
+            LibcKind::Win32
         } else {
             match name {
                 "puts" => LibcKind::StringArg,
@@ -1499,6 +1528,29 @@ impl<'a> ExprParser<'a> {
                     }
                     let len = data.iter().position(|&b| b == 0).unwrap_or(data.len());
                     return Ok(len as i32);
+                }
+                Some(LibcKind::Win32) => {
+                    // 编译期消费全部实参（字符串字面量或表达式），真实调用交给运行时 IAT。
+                    if !self.eat(b'(') {
+                        return Err(format!("{name} 缺少 ("));
+                    }
+                    if !self.eat(b')') {
+                        loop {
+                            if self.peek() == Some(b'"') {
+                                self.string_literal_value()?;
+                            } else {
+                                self.add()?;
+                            }
+                            if self.eat(b',') {
+                                continue;
+                            }
+                            if self.eat(b')') {
+                                break;
+                            }
+                            return Err(format!("{name} 实参后缺少 , 或 )"));
+                        }
+                    }
+                    return Ok(0);
                 }
                 Some(LibcKind::Scanf) => {
                     // 编译期只校验格式串和 &变量；真实返回值由运行时 scanf 决定。
@@ -3967,6 +4019,7 @@ impl<'a> RtExpr<'a> {
             }
             Some(LibcKind::Printf) => return self.libc_printf_call(name),
             Some(LibcKind::Scanf) => return self.scanf_call(name),
+            Some(LibcKind::Win32) => return self.win32_call(name),
             _ => {}
         }
         if let Some((class, method)) = name.rsplit_once("::") {
@@ -4119,6 +4172,54 @@ impl<'a> RtExpr<'a> {
         // lea rdx, [rsp+offset] —— 局部变量地址作为第二个实参。
         self.out.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, offset]);
         self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax（变参调用 AL=0）
+        self.emit_iat_call(name)
+    }
+
+    /// 生成 Win32 API 调用：实参可为字符串字面量或整数表达式，按 Microsoft x64
+    /// 顺序放入 RCX/RDX/R8/R9，AL=0（非变参），再经 IAT 间接调用。返回值留在 eax。
+    fn win32_call(&mut self, name: &str) -> Result<(), String> {
+        if !self.eat(b'(') {
+            return Err(format!("函数 {name} 缺少 ("));
+        }
+        enum Win32Arg {
+            Int(u8),
+            Str(Vec<u8>),
+        }
+        let mut args: Vec<Win32Arg> = Vec::new();
+        if !self.eat(b')') {
+            loop {
+                if self.peek() == Some(b'"') {
+                    let data = self.string_literal()?;
+                    args.push(Win32Arg::Str(data));
+                } else {
+                    // 整数表达式先求值到 eax 再存入独立暂存槽，避免后续实参借用 rcx。
+                    self.expr()?;
+                    let stage = self.alloc_arg_stage()?;
+                    store_slot(self.out, stage)?;
+                    args.push(Win32Arg::Int(stage));
+                }
+                if self.eat(b',') {
+                    continue;
+                }
+                if self.eat(b')') {
+                    break;
+                }
+                return Err(format!("函数 {name} 实参后缺少 , 或 )"));
+            }
+        }
+        if args.len() > 4 {
+            return Err(format!(
+                "Win32 函数 {name} 的实参超过 4 个（Microsoft x64 GP 寄存器上限）"
+            ));
+        }
+        // 字符串参数最后装入寄存器：整数表达式求值会借用 ecx 作暂存。
+        for (i, arg) in args.iter().enumerate() {
+            match arg {
+                Win32Arg::Int(stage) => load_param_reg(self.out, i, *stage)?,
+                Win32Arg::Str(data) => self.emit_string_arg(data, i)?,
+            }
+        }
+        self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax（非变参 AL=0）
         self.emit_iat_call(name)
     }
 
@@ -5419,7 +5520,11 @@ const TEXT_RVA: u32 = 0x1000;
 fn import_dll(symbol: &str) -> &'static str {
     let name = symbol.strip_prefix("__imp_").unwrap_or(symbol);
     match name {
-        "ExitProcess" | "GetStdHandle" | "WriteFile" => "kernel32.dll",
+        "ExitProcess" | "GetStdHandle" | "WriteFile" | "GetLastError" | "Sleep"
+        | "Beep" | "LoadLibraryA" | "LoadLibraryW" | "GetProcAddress"
+        | "GetModuleHandleA" | "GetModuleHandleW" | "GetModuleHandle" => "kernel32.dll",
+        "MessageBoxA" | "MessageBoxW" | "MessageBox" | "MessageBoxExA"
+        | "MessageBoxExW" => "user32.dll",
         _ => "msvcrt.dll",
     }
 }
@@ -6244,6 +6349,44 @@ mod tests {
         assert!(result.idata.windows(6).any(|w| w == b"strlen"));
         // lea rdx,[rip+disp32] 用于第二个实参（strlen 结果来自 eax，经 edx 传入）
         assert!(result.code.windows(3).any(|w| w == [0x8B, 0x54, 0x24]));
+    }
+
+    #[test]
+    fn win32_api_declared_in_header_uses_iat() {
+        let table = parse_libc_declarations(
+            "int MessageBoxA(void*, const char*, const char*, unsigned int);",
+        );
+        assert_eq!(table.get("MessageBoxA"), Some(&LibcKind::Win32));
+        assert_eq!(import_dll("__imp_MessageBoxA"), "user32.dll");
+        assert_eq!(import_dll("__imp_GetModuleHandleA"), "kernel32.dll");
+    }
+
+    #[test]
+    fn compiles_messagebox_with_string_args() {
+        merge_libc_decls(parse_libc_declarations(
+            "int MessageBoxA(void*, const char*, const char*, unsigned int);",
+        ));
+        let src = strip_comments(
+            "int show(void){ return MessageBoxA(0, \"hello\", \"title\", 0); } \
+             int main(void){ return show(); }",
+        );
+        let funcs = func_map(&src);
+        let obj = compile_object(&src, &funcs, false).unwrap();
+        assert!(
+            obj.symbols
+                .iter()
+                .any(|s| s.name == "__imp_MessageBoxA" && s.section == 0)
+        );
+        assert!(
+            obj.relocs
+                .iter()
+                .any(|r| r.kind == RelocKind::Iat && r.symbol == "__imp_MessageBoxA")
+        );
+        assert!(obj.text.windows(5).any(|w| w == b"hello"));
+        assert!(obj.text.windows(5).any(|w| w == b"title"));
+        let result = link_objects(&[obj]).unwrap();
+        assert!(result.idata.windows(10).any(|w| w == b"user32.dll"));
+        assert!(result.idata.windows(11).any(|w| w == b"MessageBoxA"));
     }
 
     #[test]
