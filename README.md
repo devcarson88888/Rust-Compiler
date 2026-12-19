@@ -19,7 +19,7 @@ cargo build --release
 
 产物：`target/release/rcl.exe`
 
-跑测试（当前 23 项全过）：
+跑测试（当前 38 项全过）：
 
 ```bash
 cargo test
@@ -112,15 +112,20 @@ You guessed: 42
 - **逻辑运算**：`&&` `||` `!`（`&&` / `||` 为短路求值）；**三元**：`cond ? a : b`
 - 控制流：`if / else`、`while`、`for`、**`do / while`**、**`break` / `continue`**、**`switch / case / default`**
 - **自增自减**：`i++` `++i` `i--` `--i`；**复合赋值**：`+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`
-- **一维数组**：`int a[N];` 与 `a[i]` 读写（N 为 1..64 常量；下标运行时求值）
+- **数组**：`int a[N];` / `int a[R][C]...;`（最多 4 维、总元素 ≤ 20），`a[i][j]` 下标运行时求值，按行优先线性化
+- **指针**：`int *p;`、`&x`、`*p` 读写，栈槽保存完整 64 位地址
+- **递归**：函数可调用自身；编译期模拟有界展开，运行时用 `call rel32`
+- **浮点**：`double` / `float` 局部变量与形参、SSE 算术、double 返回值、`printf %f/%g/%e`
+- **`goto` / 标签**：`goto label;` 与 `label:`，运行时回填跳转
+- **逗号表达式**：`(1, 2, 3)`、函数实参仍按逗号分隔
 - 标准注释 `/* ... */` 与 `// ...`
 - 库函数由**头文件声明驱动**：`#include <stdio.h>` 提供
   - `puts(const char*)` — 输出字符串
-  - `printf(const char*, ...)` — 支持 `%d` / `%s`，格式串后最多 3 个实参
+  - `printf(const char*, ...)` — 支持 `%d` / `%s` / `%f`，格式串后最多 3 个实参
   - `scanf("%d", &变量)` — 从 stdin 读整数写回局部变量
   - `strlen(const char*)` — 字面量编译期折叠，其余通过 IAT 调用
 
-综合样例 `examples/allfeatures.c` 覆盖上述语法，退出码 81。当前**暂不支持**：逗号表达式、多维数组、指针、函数递归、浮点、`goto`。局部数组与变量共用栈帧，数组较大时可能与表达式临时槽冲突，建议小数组（≤ 8）。
+综合样例 `examples/allfeatures.c` 覆盖基础新语法，退出码 81；`examples/allfeatures2.c` 覆盖逗号表达式、递归、`goto`、指针、浮点、多维数组，退出码 149。局部变量区固定在 `[rsp+0x20..0x4F]`，表达式临时区从 `0x50` 起，指针/数组/浮点变量不要超过局部变量区容量。
 
 头文件来自 **mingw-w64（Public Domain）**，含依赖头与 `DISCLAIMER.PD` 许可证声明；`strlen` 的兼容声明补在 `stdio.h` 末尾。
 
@@ -193,6 +198,12 @@ make rebuild    # clean + all
 "/c/Users/Administrator/新建文件夹/w64devkit/bin/make.exe" all
 ```
 
+> 如果 make 默认调用 `cmd.exe` 导致 `target/release/rcl.exe` 被拆开，显式指定 w64devkit 的 sh：
+>
+> ```bash
+> "/c/Users/Administrator/新建文件夹/w64devkit/bin/make.exe" SHELL="C:/Users/Administrator/新建文件夹/w64devkit/bin/sh.exe" all
+> ```
+
 `Makefile` 会在缺少 `target/release/rcl.exe` 时自动执行 `cargo build --release`
 先构建编译器。`rcl.exe` 是 Windows 程序，只接受相对 / Windows 路径，
 Makefile 全部使用相对路径，规避 Git Bash 的 `/c/...` 路径问题。
@@ -219,7 +230,8 @@ rcl/
 │   └── ...
 ├── examples/
 │   ├── guessnumber.c    # 猜数字示例 (C)
-│   ├── allfeatures.c    # 新语法综合示例 (C)，退出码 81
+│   ├── allfeatures.c    # C 语法综合示例，退出码 81
+│   ├── allfeatures2.c   # 逗号/递归/goto/指针/浮点/多维数组，退出码 149
 │   └── cppdemo.cpp      # 对象/this/static 示例 (C++)
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态

@@ -670,6 +670,10 @@ struct FunctionDef {
     name: String,
     params: Vec<String>,
     body: Vec<Stmt>,
+    /// 返回类型是否为 double（结果在 xmm0，而非 eax）。
+    ret_float: bool,
+    /// 形参是否为 double（在 xmm0..3 传入，而非 rcx/rdx/r8/r9）。
+    param_float: Vec<bool>,
     /// 写入 COFF 符号表的链接名。C 源文件等于 name；C++ 源文件为改编名；main 恒为 "main"。
     link_name: String,
     /// 是否为静态函数。全局函数恒为 true；类成员函数由 `static` 关键字决定。
@@ -823,27 +827,39 @@ fn param_name(part: &str) -> &str {
     }
 }
 
-fn parse_params(text: &str) -> Result<Vec<String>, String> {
+/// 解析形参列表，返回 (名字列表, 是否为 double 的标记列表)。
+/// `double x` / `float x` 走 XMM 寄存器，其余走 GP 寄存器。
+fn parse_params_typed(text: &str) -> Result<(Vec<String>, Vec<bool>), String> {
     let text = text.trim();
     if text.is_empty() || text == "void" {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut params = Vec::new();
+    let mut floats = Vec::new();
     for part in text.split(',') {
         let name = param_name(part);
         if !is_ident_name(name) {
             return Err(format!("无效的参数名: {}", part.trim()));
         }
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let is_float = words
+            .iter()
+            .any(|w| matches!(*w, "double" | "float"));
         params.push(name.to_string());
+        floats.push(is_float);
     }
     if params.len() > 4 {
         return Err("函数调用暂不支持超过 4 个参数（Microsoft x64 ABI 寄存器传参上限）".to_string());
     }
-    Ok(params)
+    Ok((params, floats))
 }
 
 fn is_return_type(t: &str) -> bool {
-    matches!(t, "int" | "void" | "bool")
+    matches!(t, "int" | "void" | "bool" | "double" | "float")
+}
+
+fn is_float_return(t: &str) -> bool {
+    matches!(t, "double" | "float")
 }
 
 /// 解析整个源文件的顶层函数定义。支持 C++ 的 class 块（其中的成员函数作为普通函数解析，
@@ -872,6 +888,7 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
     if is_cpp {
         CLASS_TABLE.with(|t| t.borrow_mut().clear());
     }
+    FLOAT_FUNCS.with(|f| f.borrow_mut().clear());
     let bytes = src.as_bytes();
     let mut funcs = Vec::new();
     let mut pos = 0usize;
@@ -920,7 +937,7 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
         }
         let close = find_close(bytes, pos, b'(', b')')?;
         let param_text = std::str::from_utf8(&bytes[pos + 1..close]).map_err(|e| e.to_string())?;
-        let params = parse_params(param_text)?;
+        let (params, param_float) = parse_params_typed(param_text)?;
         pos = close + 1;
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) != Some(&b'{') {
@@ -941,10 +958,18 @@ fn parse_functions_impl(src: &str, is_cpp: bool) -> Result<Vec<FunctionDef>, Str
             None => (None, true),
         };
         let link_name = link_name_for(&name, params.len(), is_cpp, is_static);
+        let ret_float = is_float_return(&ret_type);
+        if ret_float {
+            FLOAT_FUNCS.with(|f| {
+                f.borrow_mut().insert(name.clone());
+            });
+        }
         funcs.push(FunctionDef {
             name,
             params,
             body,
+            ret_float,
+            param_float,
             link_name,
             is_static,
             class_name,
@@ -1021,7 +1046,7 @@ fn parse_class_block(
             // 方法（可带函数体，也可只有原型）。
             let pclose = find_close(inner, ip, b'(', b')')?;
             let ptext = std::str::from_utf8(&inner[ip + 1..pclose]).map_err(|e| e.to_string())?;
-            let params = parse_params(ptext)?;
+            let (params, param_float) = parse_params_typed(ptext)?;
             ip = pclose + 1;
             skip_ws(inner, &mut ip);
             cdef.methods.push((member.clone(), is_static));
@@ -1032,10 +1057,18 @@ fn parse_class_block(
                 ip = bclose + 1;
                 let full = format!("{}::{}", class_name, member);
                 let link_name = link_name_for(&full, params.len(), is_cpp, is_static);
+                let ret_float = is_float_return(&tok);
+                if ret_float {
+                    FLOAT_FUNCS.with(|f| {
+                        f.borrow_mut().insert(full.clone());
+                    });
+                }
                 funcs.push(FunctionDef {
                     name: full,
                     params,
                     body,
+                    ret_float,
+                    param_float,
                     link_name,
                     is_static,
                     class_name: Some(class_name.clone()),
@@ -1168,11 +1201,20 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse(&mut self) -> Result<i32, String> {
-        let value = self.ternary()?;
+        let value = self.comma()?;
         self.skip();
         if self.pos != self.src.len() {
             let rest = String::from_utf8_lossy(&self.src[self.pos..]);
             return Err(format!("表达式有无法识别的内容: {rest}"));
+        }
+        Ok(value)
+    }
+
+    /// 逗号表达式（最低优先级）：a, b, c 依次求值，取最后一个值。
+    fn comma(&mut self) -> Result<i32, String> {
+        let mut value = self.ternary()?;
+        while self.eat(b',') {
+            value = self.ternary()?;
         }
         Ok(value)
     }
@@ -1183,7 +1225,7 @@ impl<'a> ExprParser<'a> {
         if !self.eat(b'?') {
             return Ok(cond);
         }
-        let yes = self.ternary()?;
+        let yes = self.comma()?; // C 语法：?: 的中间操作数是完整表达式（含逗号）
         if !self.eat(b':') {
             return Err("三元运算符缺少 :".to_string());
         }
@@ -1410,6 +1452,16 @@ impl<'a> ExprParser<'a> {
         if self.eat(b'~') {
             return Ok(!self.unary()?);
         }
+        // 取地址 &x / 解引用 *p：编译期地址不可知，返回 0 占位（真实值由运行时生成）。
+        if self.peek() == Some(b'&') && !self.at2(b'&', b'&') {
+            self.pos += 1;
+            let _ = self.qualified_ident().ok_or_else(|| "取地址缺少变量名".to_string())?;
+            return Ok(0);
+        }
+        if self.eat(b'*') {
+            let _ = self.unary()?;
+            return Ok(0);
+        }
         // 前缀自增/自减 ++i / --i（副作用在编译期模拟中直接生效需左值，见运行时处理）。
         if self.at2(b'+', b'+') || self.at2(b'-', b'-') {
             return Err("编译期表达式暂不支持前缀 ++/--，请在语句中使用".to_string());
@@ -1420,7 +1472,7 @@ impl<'a> ExprParser<'a> {
             return Ok(0);
         }
         if self.eat(b'(') {
-            let value = self.ternary()?;
+            let value = self.comma()?;
             if !self.eat(b')') {
                 return Err("缺少 )".to_string());
             }
@@ -1519,13 +1571,19 @@ impl<'a> ExprParser<'a> {
                 let args = self.parse_args_compile()?;
                 return call_function(&name, &args, self.funcs, 0);
             }
-            // 数组下标读取 a[const]：编译期用 "a[idx]" 作为模拟键。
+            // 数组下标读取 a[i][j]...：编译期用 "a[i][j]" 作为模拟键。
             if self.eat(b'[') {
-                let idx = self.add()?;
-                if !self.eat(b']') {
-                    return Err("数组下标缺少 ]".to_string());
+                let mut key = name.clone();
+                loop {
+                    let idx = self.add()?;
+                    key.push_str(&format!("[{idx}]"));
+                    if !self.eat(b']') {
+                        return Err("数组下标缺少 ]".to_string());
+                    }
+                    if !self.eat(b'[') {
+                        break;
+                    }
                 }
-                let key = format!("{name}[{idx}]");
                 return self
                     .vars
                     .get(&key)
@@ -1618,6 +1676,16 @@ impl<'a> ExprParser<'a> {
         while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
+        // 浮点字面量：编译期模拟用截断值占位（真实值走 SSE 运行时）。
+        if self.src.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+            let v: f64 = text.parse().map_err(|e| format!("浮点数字无效: {e}"))?;
+            return Ok(v as i32);
+        }
         if self.pos == start {
             return Err("期望整数".to_string());
         }
@@ -1650,6 +1718,120 @@ fn is_ident_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn array_total(dims: &[usize]) -> usize {
+    dims.iter().product()
+}
+
+fn array_element_keys(name: &str, dims: &[usize]) -> Vec<String> {
+    let mut keys = vec![name.to_string()];
+    for &dim in dims {
+        let mut next = Vec::new();
+        for prefix in keys {
+            for i in 0..dim {
+                next.push(format!("{prefix}[{i}]"));
+            }
+        }
+        keys = next;
+    }
+    keys
+}
+
+/// 解析 `int a[2][3];` 里的 `a[2][3]`。返回 None 表示不是数组声明。
+fn parse_array_decl(decl: &str) -> Result<Option<(String, Vec<usize>)>, String> {
+    let bytes = decl.as_bytes();
+    let lb = match bytes.iter().position(|&b| b == b'[') {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let name = decl[..lb].trim();
+    if !is_ident_name(name) {
+        return Err(format!("无效的数组名: {name}"));
+    }
+    let mut dims = Vec::new();
+    let mut i = lb;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'[' {
+            return Err("数组声明只支持 a[N][M]...，不支持初始化列表".to_string());
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            return Err("数组大小必须是正整数常量".to_string());
+        }
+        let size: usize = decl[start..i]
+            .parse()
+            .map_err(|_| "数组大小必须是正整数常量".to_string())?;
+        if size == 0 || size > 64 {
+            return Err("数组每一维大小必须在 1..64 之间".to_string());
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b']' {
+            return Err("数组声明缺少 ]".to_string());
+        }
+        i += 1;
+        dims.push(size);
+    }
+    if dims.is_empty() || dims.len() > 4 {
+        return Err("数组维度必须在 1..4 之间".to_string());
+    }
+    Ok(Some((name.to_string(), dims)))
+}
+
+/// 解析 `a[i][j]` 形式的多维下标左值。
+fn parse_subscript_lvalue(text: &str) -> Option<(String, Vec<String>)> {
+    let bytes = text.as_bytes();
+    let lb = bytes.iter().position(|&b| b == b'[')?;
+    let arr = text[..lb].trim();
+    if !is_ident_name(arr) {
+        return None;
+    }
+    let mut indices = Vec::new();
+    let mut i = lb;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'[' {
+            return None;
+        }
+        let mut depth = 1i32;
+        let start = i + 1;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'[' {
+                depth += 1;
+            } else if bytes[i] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        indices.push(text[start..i].trim().to_string());
+        i += 1;
+    }
+    if indices.is_empty() {
+        None
+    } else {
+        Some((arr.to_string(), indices))
+    }
+}
+
 /// 解析 main 函数体：分配局部变量栈槽、生成赋值代码，返回 main 的返回值。
 #[derive(Clone, Debug)]
 enum CmpOp {
@@ -1675,6 +1857,16 @@ enum Stmt {
     Assign {
         name: String,
         expr: String,
+    },
+    /// 指针声明 `int *p;` / `int *p = &x;`，栈上占 8 字节保存完整地址。
+    PtrDecl {
+        name: String,
+        init: Option<String>,
+    },
+    /// 双精度浮点声明 `double d = 1.5;`，栈上占 8 字节。
+    FloatDecl {
+        name: String,
+        init: Option<String>,
     },
     Expr(String), // 独立的表达式语句，如 puts("hi")
     Return(String),
@@ -1708,8 +1900,11 @@ enum Stmt {
     },
     Break,
     Continue,
-    /// int a[N]; —— 栈上连续 int 数组（当前仅支持常量下标读写）。
-    ArrayDecl { name: String, size: usize },
+    /// 标签定义 `label:`（函数内唯一）；goto 目标。
+    Label(String),
+    Goto(String),
+    /// int a[R][C]...; —— 栈上连续 int 数组，按行优先线性化。
+    ArrayDecl { name: String, dims: Vec<usize> },
     /// switch (expr) { case N: ...; default: ... }
     Switch {
         expr: String,
@@ -1976,6 +2171,33 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         return Ok(Stmt::Block(stmts));
     }
 
+    // goto label; —— 标签跳转。
+    if starts_with_keyword(bytes, *pos, b"goto") {
+        *pos += 4;
+        skip_ws(bytes, pos);
+        let label = parse_ident(bytes, pos)
+            .ok_or_else(|| "goto 缺少标签名".to_string())?;
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b';') {
+            *pos += 1;
+        }
+        return Ok(Stmt::Goto(label));
+    }
+
+    // label: —— 标签定义（标识符后紧跟单个冒号，排除 :: 与 ?:）。
+    // 先探测再决定是否消费，避免把普通语句误判为标签。
+    {
+        let probe = *pos;
+        if let Some(label) = parse_ident(bytes, pos) {
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b':') && bytes.get(*pos + 1) != Some(&b':') {
+                *pos += 1;
+                return Ok(Stmt::Label(label));
+            }
+        }
+        *pos = probe;
+    }
+
     if starts_with_keyword(bytes, *pos, b"if") {
         *pos += 2;
         skip_ws(bytes, pos);
@@ -2165,34 +2387,36 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
         Some(3)
     } else if starts_with_keyword(bytes, *pos, b"bool") {
         Some(4)
+    } else if starts_with_keyword(bytes, *pos, b"double") {
+        Some(6)
+    } else if starts_with_keyword(bytes, *pos, b"float") {
+        Some(5)
     } else {
         None
     };
+    let decl_is_float = decl_kw_len.is_some_and(|n| n == 6 || n == 5);
     if let Some(kw_len) = decl_kw_len {
         *pos += kw_len;
         let end = find_unquoted_byte(bytes, *pos, b';').ok_or("变量声明缺少 ;")?;
         let decl = std::str::from_utf8(&bytes[*pos..end])
             .map_err(|e| e.to_string())?
             .trim();
-        // 数组声明：int a[N];（只支持常量大小，暂不支持初始化列表）
-        if let Some(lb) = decl.find('[') {
-            let name = decl[..lb].trim();
-            let rb = decl.rfind(']').ok_or("数组声明缺少 ]")?;
-            let size_text = decl[lb + 1..rb].trim();
-            let size = size_text
-                .parse::<usize>()
-                .map_err(|_| format!("数组大小必须是正整数常量: {size_text}"))?;
-            if size == 0 || size > 64 {
-                return Err("数组大小必须在 1..64 之间".to_string());
-            }
-            if !is_ident_name(name) {
-                return Err(format!("无效的数组名: {name}"));
+        // 指针声明：int *p; / int *p = &x;
+        if let Some(rest) = decl.strip_prefix('*') {
+            let (name, init) = match split_once_unquoted(rest, '=') {
+                Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
+                None => (rest.trim().to_string(), None),
+            };
+            if !is_ident_name(&name) {
+                return Err(format!("无效的指针名: {name}"));
             }
             *pos = end + 1;
-            return Ok(Stmt::ArrayDecl {
-                name: name.to_string(),
-                size,
-            });
+            return Ok(Stmt::PtrDecl { name, init });
+        }
+        // 数组声明：int a[N][M]...;（常量维度，行优先线性化；不支持初始化列表）
+        if let Some((name, dims)) = parse_array_decl(decl)? {
+            *pos = end + 1;
+            return Ok(Stmt::ArrayDecl { name, dims });
         }
         let (name, init) = match split_once_unquoted(decl, '=') {
             Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
@@ -2202,6 +2426,9 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
             return Err(format!("无效的变量名: {name}"));
         }
         *pos = end + 1;
+        if decl_is_float {
+            return Ok(Stmt::FloatDecl { name, init });
+        }
         return Ok(Stmt::Decl { name, init });
     }
 
@@ -2300,7 +2527,9 @@ fn parse_stmt(bytes: &[u8], pos: &mut usize) -> Result<Stmt, String> {
                 is_ident_name(t[..lb].trim())
             }
         };
-        let valid_lvalue = is_ident_name(name) || parse_member_ref(name).is_some() || is_subscript;
+        let is_deref = name.starts_with('*') && is_ident_name(name[1..].trim());
+        let valid_lvalue =
+            is_ident_name(name) || parse_member_ref(name).is_some() || is_subscript || is_deref;
         if valid_lvalue && !expr.starts_with('=') {
             return Ok(Stmt::Assign {
                 name: name.to_string(),
@@ -2337,21 +2566,54 @@ fn collect_slots(
                 if slots.contains_key(name) {
                     return Err(format!("变量重复定义: {name}"));
                 }
-                if *next_offset > 0x70 {
-                    return Err("局部变量过多".to_string());
+                if *next_offset >= 0x50 {
+                    return Err("局部变量过多（局部变量区为 0x20..0x4F）".to_string());
                 }
                 slots.insert(name.clone(), *next_offset);
                 *next_offset += 4;
             }
-            Stmt::ArrayDecl { name, size } => {
+            Stmt::PtrDecl { name, .. } => {
                 if slots.contains_key(name) {
                     return Err(format!("变量重复定义: {name}"));
                 }
-                let bytes = (*size as u8) * 4;
-                if *next_offset + bytes > 0x70 {
+                if *next_offset + 8 > 0x50 {
+                    return Err("局部指针过多".to_string());
+                }
+                slots.insert(name.clone(), *next_offset);
+                PTR_VARS.with(|s| {
+                    s.borrow_mut().insert(name.clone());
+                });
+                *next_offset += 8;
+            }
+            Stmt::FloatDecl { name, .. } => {
+                if slots.contains_key(name) {
+                    return Err(format!("变量重复定义: {name}"));
+                }
+                if *next_offset + 8 > 0x50 {
+                    return Err("局部浮点变量过多".to_string());
+                }
+                slots.insert(name.clone(), *next_offset);
+                FLOAT_VARS.with(|s| {
+                    s.borrow_mut().insert(name.clone());
+                });
+                *next_offset += 8;
+            }
+            Stmt::ArrayDecl { name, dims } => {
+                if slots.contains_key(name) {
+                    return Err(format!("变量重复定义: {name}"));
+                }
+                let total = array_total(dims);
+                if total == 0 || total > 20 {
+                    return Err("数组元素总数必须在 1..20 之间".to_string());
+                }
+                let bytes = (total * 4) as u8;
+                if *next_offset + bytes > 0x50 {
                     return Err("局部数组过大".to_string());
                 }
                 slots.insert(name.clone(), *next_offset);
+                ARRAY_DIMS.with(|m| {
+                    m.borrow_mut().insert(name.clone(), dims.clone());
+                });
                 *next_offset += bytes;
             }
             Stmt::ObjDecl { name, class } => {
@@ -2359,7 +2621,7 @@ fn collect_slots(
                     return Err(format!("变量重复定义: {name}"));
                 }
                 let size = class_def(class).map(|c| c.size).unwrap_or(4);
-                if *next_offset + size as u8 > 0x70 {
+                if *next_offset + size as u8 > 0x50 {
                     return Err("局部对象过多".to_string());
                 }
                 slots.insert(name.clone(), *next_offset);
@@ -2443,9 +2705,21 @@ fn simulate(
                 // 对象本身不是 int：编译期模拟只占位，字段读写模拟为 0。
                 values.insert(name.clone(), 0);
             }
-            Stmt::ArrayDecl { name, size } => {
-                for i in 0..*size {
-                    values.insert(format!("{name}[{i}]"), 0);
+            Stmt::PtrDecl { name, .. } => {
+                // 指针地址编译期不可知，占位为 0。
+                values.insert(name.clone(), 0);
+            }
+            Stmt::FloatDecl { name, init } => {
+                // 浮点值编译期以截断 int 占位，保证控制流模拟不报错。
+                let value = match init {
+                    Some(expr) => eval_with_vars(expr, values, funcs)?,
+                    None => 0,
+                };
+                values.insert(name.clone(), value);
+            }
+            Stmt::ArrayDecl { name, dims } => {
+                for key in array_element_keys(name, dims) {
+                    values.insert(key, 0);
                 }
             }
             Stmt::Assign { name, expr } => {
@@ -2465,6 +2739,9 @@ fn simulate(
                 FLOW_SIGNAL.with(|f| f.set(FlowSignal::Continue));
                 return Ok(None);
             }
+            // goto 的真实跳转由运行时代码生成完成；编译期模拟只求兜底值，
+            // 这里按 no-op 处理，避免模拟阶段陷入跳转环路。
+            Stmt::Label(_) | Stmt::Goto(_) => {}
             Stmt::If {
                 lhs,
                 op,
@@ -2627,6 +2904,26 @@ thread_local! {
     static FLOW_SIGNAL: std::cell::Cell<FlowSignal> = const { std::cell::Cell::new(FlowSignal::Normal) };
     /// 运行时代码生成的循环跳转栈（内层循环在栈顶）。
     static LOOP_STACK: std::cell::RefCell<Vec<LoopCtx>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// 运行时：当前函数已定义的标签名 -> 代码内偏移。
+    static LABEL_DEFS: std::cell::RefCell<HashMap<String, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// 运行时：待回填的 goto 补丁 (标签名, patch 下标)。
+    static LABEL_GOTOS: std::cell::RefCell<Vec<(String, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// 当前函数里声明为指针的变量名（用于区分 4 字节 int 与 8 字节地址槽）。
+    static PTR_VARS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+    /// 当前函数里声明的数组维度（按声明顺序，行优先线性化）。
+    static ARRAY_DIMS: std::cell::RefCell<HashMap<String, Vec<usize>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// 当前函数里声明为 double 的变量名（形参 + 局部变量）。
+    static FLOAT_VARS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+    /// 全局：返回 double 的函数名集合（用于调用点判断结果在 xmm0）。
+    static FLOAT_FUNCS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+    /// 当前正在编译的函数是否返回 double：决定 return 用 xmm0 还是 eax。
+    static CURRENT_IS_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn compiling_cpp() -> bool {
@@ -2634,21 +2931,29 @@ fn compiling_cpp() -> bool {
 }
 
 /// 编译期函数调用深度守卫：离开作用域时自动减一。
-struct CallDepthGuard;
+/// 递归已支持：编译期只对有限深度做常量折叠；超出上限时回退为 0，
+/// 不阻断编译（真正的递归由运行时 call rel32 + 独立栈帧完成）。
+struct CallDepthGuard {
+    too_deep: bool,
+}
+
+/// 编译期模拟允许的最大调用深度。超过后返回兜底值 0，避免无限递归。
+const MAX_SIM_DEPTH: usize = 512;
 
 impl CallDepthGuard {
-    fn enter() -> Result<Self, String> {
+    fn enter() -> Self {
         let depth = CALL_DEPTH.with(|d| {
             let next = d.get() + 1;
             d.set(next);
             next
         });
-        if depth > 32 {
-            CALL_DEPTH.with(|d| d.set(d.get() - 1));
-            Err("函数调用层次过深（暂不支持递归）".to_string())
-        } else {
-            Ok(CallDepthGuard)
+        CallDepthGuard {
+            too_deep: depth > MAX_SIM_DEPTH,
         }
+    }
+
+    fn too_deep(&self) -> bool {
+        self.too_deep
     }
 }
 
@@ -2665,7 +2970,11 @@ fn call_function(
     funcs: &FuncTable,
     _depth: usize,
 ) -> Result<i32, String> {
-    let _guard = CallDepthGuard::enter()?;
+    let guard = CallDepthGuard::enter();
+    // 递归折叠超过上限：返回兜底值 0，编译继续；运行时递归不受此限制。
+    if guard.too_deep() {
+        return Ok(0);
+    }
     let Some(func) = resolve_func(funcs, name, args.len()) else {
         // 外部函数（定义在别的 .obj 里）或实参个数与任何重载都不匹配：
         // 编译期没有函数体可模拟。返回 0 兜底；真正的调用由运行时 call + 链接期
@@ -2692,10 +3001,43 @@ fn inverted_jcc_opcode(op: &CmpOp) -> [u8; 2] {
     }
 }
 
-/// printf 的实参：整数（已求值并存入栈暂存槽）或字符串字面量（待生成指针）。
+/// printf 的实参：整数（已求值并存入栈暂存槽）、字符串字面量、或 double（存 8 字节槽）。
 enum PrintfArg {
     Int(u8),
     Str(Vec<u8>),
+    Float(u8),
+}
+
+/// 解析格式串里的转换说明，返回每个实参是否为浮点（%f/%g/%e）。
+/// 跳过 %% 转义；只识别单个转换字符。
+fn printf_specifiers(fmt: &[u8]) -> Vec<bool> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < fmt.len() {
+        if fmt[i] == 0 {
+            break;
+        }
+        if fmt[i] == b'%' {
+            if i + 1 < fmt.len() && fmt[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            // 跳过标志/宽度/精度字符，找到转换字符。
+            i += 1;
+            while i < fmt.len()
+                && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'1'..=b'9' | b'.')
+            {
+                i += 1;
+            }
+            if i < fmt.len() {
+                out.push(matches!(fmt[i], b'f' | b'g' | b'e' | b'F' | b'G' | b'E'));
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[derive(Copy, Clone)]
@@ -2729,6 +3071,86 @@ fn store_slot(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
     }
     out.extend_from_slice(&[0x89, 0x44, 0x24, offset]); // mov [rsp+off], eax
     Ok(())
+}
+
+/// 取局部变量地址：lea rax, [rsp+off]（64 位地址进 rax）。
+fn lea_slot_rax(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0x48, 0x8D, 0x44, 0x24, offset]);
+    Ok(())
+}
+
+/// 从栈槽加载 64 位指针到 rax：mov rax, [rsp+off]。
+fn load_ptr_rax(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, offset]);
+    Ok(())
+}
+
+/// 把 rax 的 64 位地址存入栈槽：mov [rsp+off], rax。
+fn store_ptr_rax(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, offset]);
+    Ok(())
+}
+
+// ---- SSE double 辅助 ----
+// xmm0 作为浮点表达式累加器；xmm1 作为暂存。
+
+/// movsd xmm0, [rsp+off] —— 加载 double 局部变量。
+fn load_double(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x44, 0x24, offset]);
+    Ok(())
+}
+
+/// movsd [rsp+off], xmm0 —— 保存 double 局部变量。
+fn store_double(out: &mut Vec<u8>, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    out.extend_from_slice(&[0xF2, 0x0F, 0x11, 0x44, 0x24, offset]);
+    Ok(())
+}
+
+/// 把 64 位立即数（double 的位模式）装入 rax 再 movq 到 xmm0。
+fn mov_double_imm(out: &mut Vec<u8>, value: f64) {
+    out.push(0x48); // REX.W
+    out.push(0xB8); // mov rax, imm64
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
+    out.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+}
+
+/// 浮点二元运算：xmm0 = xmm0 op xmm1。
+#[derive(Copy, Clone)]
+enum FloatArith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+fn emit_float_arith(out: &mut Vec<u8>, op: FloatArith) {
+    let opcodes: [u8; 4] = match op {
+        FloatArith::Add => [0xF2, 0x0F, 0x58, 0xC5], // addsd xmm0, xmm5
+        FloatArith::Sub => [0xF2, 0x0F, 0x5C, 0xC5], // subsd xmm0, xmm5
+        FloatArith::Mul => [0xF2, 0x0F, 0x59, 0xC5], // mulsd xmm0, xmm5
+        FloatArith::Div => [0xF2, 0x0F, 0x5E, 0xC5], // divsd xmm0, xmm5
+    };
+    out.extend_from_slice(&opcodes);
+}
+
+/// int -> double：cvtsi2sd xmm0, eax（eax 已在低位）。
+fn emit_int_to_double(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xF2, 0x0F, 0x2A, 0xC0]);
 }
 
 /// 拆分 `obj.field` / `obj->field` / `this->field`，返回 (对象名, 字段名)。
@@ -2819,6 +3241,22 @@ fn spill_param_reg(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), St
     Ok(())
 }
 
+/// 把第 index 个 XMM 参数寄存器（xmm0..3）的 double 存到 [rsp+offset]。
+fn spill_xmm_param(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    let modrm: [u8; 4] = match index {
+        0 => [0x44, 0x24, offset, 0], // movsd [rsp+off], xmm0 = F2 0F 11 44 24 off
+        1 => [0x4C, 0x24, offset, 0],
+        2 => [0x54, 0x24, offset, 0],
+        3 => [0x5C, 0x24, offset, 0],
+        _ => return Err("XMM 参数寄存器最多 4 个".to_string()),
+    };
+    out.extend_from_slice(&[0xF2, 0x0F, 0x11, modrm[0], modrm[1], modrm[2]]);
+    Ok(())
+}
+
 /// 把 [rsp+offset] 加载到第 index 个参数寄存器（ecx/edx/r8d/r9d）。
 fn load_param_reg(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), String> {
     if offset > 0x7F {
@@ -2829,6 +3267,22 @@ fn load_param_reg(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), Str
         1 => out.extend_from_slice(&[0x8B, 0x54, 0x24, offset]), // mov edx, [rsp+off]
         2 => out.extend_from_slice(&[0x44, 0x8B, 0x44, 0x24, offset]), // mov r8d, [rsp+off]
         3 => out.extend_from_slice(&[0x44, 0x8B, 0x4C, 0x24, offset]), // mov r9d, [rsp+off]
+        _ => return Err("参数寄存器最多 4 个".to_string()),
+    }
+    Ok(())
+}
+
+/// 把 [rsp+offset] 的 64 位值加载到第 index 个 GP 参数寄存器（rcx/rdx/r8/r9）。
+/// Microsoft x64 变参调用要求浮点实参的 64 位 bit pattern 同时出现在对应 GP 寄存器。
+fn load_param_reg_64(out: &mut Vec<u8>, index: usize, offset: u8) -> Result<(), String> {
+    if offset > 0x7F {
+        return Err("栈槽偏移过大".to_string());
+    }
+    match index {
+        0 => out.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, offset]), // mov rcx, [rsp+off]
+        1 => out.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, offset]), // mov rdx, [rsp+off]
+        2 => out.extend_from_slice(&[0x4C, 0x8B, 0x44, 0x24, offset]), // mov r8, [rsp+off]
+        3 => out.extend_from_slice(&[0x4C, 0x8B, 0x4C, 0x24, offset]), // mov r9, [rsp+off]
         _ => return Err("参数寄存器最多 4 个".to_string()),
     }
     Ok(())
@@ -3091,6 +3545,62 @@ impl<'a> RtExpr<'a> {
         Ok(offset)
     }
 
+    /// 分配一个 8 字节浮点暂存槽（0x50/0x58/0x60），供 printf 变参 GP 镜像使用。
+    fn float_stage(&mut self) -> Result<u8, String> {
+        let offset = self.temp_next;
+        if offset > 0x60 {
+            return Err("浮点实参过多（暂存槽耗尽）".to_string());
+        }
+        self.temp_next += 8;
+        Ok(offset)
+    }
+
+    /// 读取一个浮点实参文本（到顶层逗号或右括号），生成 SSE 代码，结果同时放进
+    /// 第 xmm_index 个 XMM 寄存器和 save 栈槽（后者供变参 GP 镜像使用）。
+    fn emit_float_arg(
+        &mut self,
+        save: u8,
+        xmm_index: usize,
+        funcs: &FuncTable,
+    ) -> Result<(), String> {
+        self.skip();
+        let start = self.pos;
+        let mut depth = 0i32;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if b == b',' && depth == 0 {
+                break;
+            }
+            self.pos += 1;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| e.to_string())?
+            .trim();
+        emit_float_expr(text, self.slots, funcs, self.out, self.patches)?;
+        if xmm_index > 0 {
+            let modrm = 0xC0 | ((xmm_index as u8) << 3); // movsd xmmN, xmm0
+            self.out.extend_from_slice(&[0xF2, 0x0F, 0x10, modrm]);
+        }
+        spill_xmm_param(self.out, xmm_index, save)
+    }
+
+    /// 顶层表达式入口：允许逗号表达式 a, b, c（逐个求值，最后值留在 eax）。
+    /// 注意函数实参走 expr()（不含逗号），避免把实参分隔符吃掉。
+    fn comma(&mut self) -> Result<(), String> {
+        self.expr()?;
+        while self.eat(b',') {
+            self.expr()?;
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> Result<(), String> {
         self.ternary()
     }
@@ -3106,7 +3616,7 @@ impl<'a> RtExpr<'a> {
         emit_bool_normalize(self.out); // cond -> 0/1，据 ZF 判断
         // cond==0 -> 跳到 else
         let to_else = self.emit_jump(&[0x0F, 0x84])?; // je rel32
-        self.expr()?; // yes 分支（可递归三元）
+        self.comma()?; // yes 分支（完整表达式，可含逗号/递归三元）
         if !self.eat(b':') {
             return Err("三元运算符缺少 :".to_string());
         }
@@ -3521,22 +4031,34 @@ impl<'a> RtExpr<'a> {
     }
 
     /// 生成 printf(const char* fmt, ...) 的调用。
-    /// 整数实参先求值存入栈暂存槽，字符串实参记下数据；随后统一装入 rcx/rdx/r8/r9。
-    /// 变参调用前把 AL 清零（表示未使用 XMM 寄存器），返回值由 eax 带回。
+    /// 整数实参先求值存入栈暂存槽；浮点实参直接求值到对应 XMM 寄存器，
+    /// 调用前再把 64 位 bit pattern 镜像到对应 GP 寄存器（Microsoft x64 变参规则）。
     fn libc_printf_call(&mut self, name: &str) -> Result<(), String> {
         if !self.eat(b'(') {
             return Err("函数调用缺少 (".to_string());
         }
         let fmt = self.string_literal()?;
+        // 从格式串推断每个实参是否为浮点：%f/%g/%e 视为 double。
+        let specifiers = printf_specifiers(&fmt);
         let mut args: Vec<PrintfArg> = Vec::new();
         while self.eat(b',') {
             if self.peek() == Some(b'"') {
                 args.push(PrintfArg::Str(self.string_literal()?));
             } else {
-                self.expr()?;
-                let stage = self.alloc_arg_stage()?;
-                store_slot(self.out, stage)?;
-                args.push(PrintfArg::Int(stage));
+                let idx = args.len();
+                let is_float = specifiers.get(idx).copied().unwrap_or(false);
+                if is_float {
+                    // 格式串占 arg0，所以第一个浮点实参进 xmm1/rdx。
+                    let save = self.float_stage()?;
+                    let funcs = self.funcs;
+                    self.emit_float_arg(save, idx + 1, funcs)?;
+                    args.push(PrintfArg::Float(save));
+                } else {
+                    self.expr()?;
+                    let stage = self.alloc_arg_stage()?;
+                    store_slot(self.out, stage)?;
+                    args.push(PrintfArg::Int(stage));
+                }
             }
         }
         if !self.eat(b')') {
@@ -3547,13 +4069,24 @@ impl<'a> RtExpr<'a> {
         }
         // 格式串最后装入 rcx：整数表达式求值时会把 ecx 当暂存寄存器用。
         self.emit_string_arg(&fmt, 0)?;
+        let mut xmm_used = 0usize;
         for (i, arg) in args.iter().enumerate() {
             match arg {
                 PrintfArg::Int(stage) => load_param_reg(self.out, i + 1, *stage)?,
                 PrintfArg::Str(data) => self.emit_string_arg(data, i + 1)?,
+                PrintfArg::Float(save) => {
+                    // 值已在 xmm(i+1)；栈槽里的 bit pattern 按变参规则镜像到 GP 寄存器。
+                    load_param_reg_64(self.out, i + 1, *save)?;
+                    xmm_used += 1;
+                }
             }
         }
-        self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax（变参调用 AL=0）
+        // 变参调用：AL = 用到的 XMM 寄存器个数（影响 printf 保存 xmm6..）。
+        if xmm_used == 0 {
+            self.out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        } else {
+            self.out.extend_from_slice(&[0xB0, xmm_used as u8]); // mov al, imm8
+        }
         self.emit_iat_call(name)
     }
 
@@ -3601,6 +4134,45 @@ impl<'a> RtExpr<'a> {
         Ok(())
     }
 
+    /// 消费 `a[i][j]...` 的全部下标，按行优先算出线性元素下标，结果留在 eax。
+    fn emit_array_linear(&mut self, name: &str) -> Result<(), String> {
+        let dims = ARRAY_DIMS.with(|m| m.borrow().get(name).cloned())
+            .ok_or_else(|| format!("未定义数组: {name}"))?;
+        let saved = self.temp_next;
+        let linear_slot = 0x74u8; // 独立于表达式临时区，避免下标表达式覆盖
+        mov_imm(self.out, Reg::Eax, 0);
+        store_slot(self.out, linear_slot)?;
+        let mut k = 0usize;
+        loop {
+            if k >= dims.len() {
+                return Err("数组下标过多".to_string());
+            }
+            self.add()?; // index -> eax
+            let stride = array_total(&dims[k + 1..]);
+            load_slot(self.out, Reg::Ecx, linear_slot)?;
+            if stride > 1 {
+                if stride > 0x7F {
+                    return Err("数组维度过大".to_string());
+                }
+                self.out.extend_from_slice(&[0x6B, 0xC9, stride as u8]); // imul ecx, ecx, imm8
+            }
+            self.out.extend_from_slice(&[0x01, 0xC8]); // add eax, ecx
+            store_slot(self.out, linear_slot)?;
+            if !self.eat(b']') {
+                return Err("数组下标缺少 ]".to_string());
+            }
+            k += 1;
+            if !self.eat(b'[') {
+                break;
+            }
+        }
+        if k != dims.len() {
+            return Err("数组下标不足".to_string());
+        }
+        self.temp_next = saved;
+        Ok(())
+    }
+
     fn unary(&mut self) -> Result<(), String> {
         if self.eat(b'-') {
             self.unary()?;
@@ -3624,8 +4196,33 @@ impl<'a> RtExpr<'a> {
             emit_bit_not(self.out);
             return Ok(());
         }
+        // 取地址 &x：lea rax,[rsp+off]。结果作为 64 位地址留在 rax。
+        if self.peek() == Some(b'&') && !self.at2(b'&', b'&') {
+            self.pos += 1;
+            let name = self
+                .qualified_ident()
+                .ok_or_else(|| "取地址缺少变量名".to_string())?;
+            let offset = *self
+                .slots
+                .get(&name)
+                .ok_or_else(|| format!("未定义变量: {name}"))?;
+            return lea_slot_rax(self.out, offset);
+        }
+        // 解引用 *p：先取指针值到 rax，再 mov eax,[rax]（读 4 字节 int）。
+        if self.eat(b'*') {
+            let name = self
+                .qualified_ident()
+                .ok_or_else(|| "解引用缺少指针名".to_string())?;
+            let offset = *self
+                .slots
+                .get(&name)
+                .ok_or_else(|| format!("未定义指针: {name}"))?;
+            load_ptr_rax(self.out, offset)?;
+            self.out.extend_from_slice(&[0x8B, 0x00]); // mov eax, [rax]
+            return Ok(());
+        }
         if self.eat(b'(') {
-            self.expr()?;
+            self.comma()?;
             if !self.eat(b')') {
                 return Err("缺少 )".to_string());
             }
@@ -3672,12 +4269,9 @@ impl<'a> RtExpr<'a> {
                 .slots
                 .get(&name)
                 .ok_or_else(|| format!("未定义变量: {name}"))?;
-            // 数组下标读取 a[idx]：idx 在 eax，用 [rsp + rax*4 + offset] 取值。
+            // 数组下标读取 a[i][j]...：线性下标在 eax，用 [rsp + rax*4 + offset] 取值。
             if self.eat(b'[') {
-                self.add()?; // index -> eax（rax 低位，高位已被 32 位指令清零）
-                if !self.eat(b']') {
-                    return Err("数组下标缺少 ]".to_string());
-                }
+                self.emit_array_linear(&name)?;
                 if offset > 0x7F {
                     return Err("数组基址偏移过大".to_string());
                 }
@@ -3692,6 +4286,317 @@ impl<'a> RtExpr<'a> {
         mov_imm(self.out, Reg::Eax, value);
         Ok(())
     }
+}
+
+/// 浮点表达式解析/代码生成：结果留在 xmm0。支持 double 字面量、double 变量、
+/// int 变量/字面量（隐式 cvtsi2sd）、+ - * /、括号、一元负号，以及返回 double 的函数调用。
+struct FloatExpr<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    slots: &'a HashMap<String, u8>,
+    funcs: &'a FuncTable,
+    patches: &'a mut Vec<Patch>,
+    out: &'a mut Vec<u8>,
+    temp_next: u8,
+}
+
+impl<'a> FloatExpr<'a> {
+    fn skip(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.skip();
+        self.bytes.get(self.pos).copied()
+    }
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip();
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn identifier(&mut self) -> Option<String> {
+        self.skip();
+        let start = self.pos;
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphabetic() || self.bytes[self.pos] == b'_')
+        {
+            self.pos += 1;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            Some(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+        } else {
+            None
+        }
+    }
+
+    fn expr(&mut self) -> Result<(), String> {
+        self.add()
+    }
+
+    /// add/mul 层：左值留在 xmm0，右值进 xmm1，合成 xmm0 = xmm0 op xmm1。
+    /// 由于 xmm0 会被右值覆盖，左值先存入临时栈槽（8 字节）。
+    fn binary_level<F>(&mut self, mut sub: F, op: FloatArith) -> Result<(), String>
+    where
+        F: FnMut(&mut Self) -> Result<(), String>,
+    {
+        let base = self.temp_next;
+        sub(self)?;
+        loop {
+            let need = match op {
+                FloatArith::Add => {
+                    if self.peek() == Some(b'+') {
+                        true
+                    } else {
+                        self.peek() == Some(b'-')
+                    }
+                }
+                FloatArith::Mul => {
+                    if self.peek() == Some(b'*') {
+                        true
+                    } else {
+                        self.peek() == Some(b'/')
+                    }
+                }
+                _ => false,
+            };
+            if !need {
+                break;
+            }
+            let actual = self.bytes[self.pos];
+            self.pos += 1;
+            let temp = self.temp_next;
+            if temp + 8 > 0x70 {
+                return Err("浮点表达式嵌套过深（临时槽耗尽）".to_string());
+            }
+            self.temp_next += 8;
+            store_double(self.out, temp)?;
+            sub(self)?;
+            // xmm5 = 右值, xmm0 = 左值（xmm1..3 留给函数实参，避免互相覆盖）
+            self.out.extend_from_slice(&[0xF2, 0x0F, 0x10, 0xE8]); // movsd xmm5, xmm0
+            load_double(self.out, temp)?; // xmm0 = 左值
+            let real_op = match (op, actual) {
+                (FloatArith::Add, b'+') => FloatArith::Add,
+                (FloatArith::Add, b'-') => FloatArith::Sub,
+                (FloatArith::Mul, b'*') => FloatArith::Mul,
+                (FloatArith::Mul, b'/') => FloatArith::Div,
+                _ => unreachable!(),
+            };
+            emit_float_arith(self.out, real_op);
+            self.temp_next = temp; // 归还本轮槽
+        }
+        self.temp_next = base;
+        Ok(())
+    }
+
+    fn add(&mut self) -> Result<(), String> {
+        self.binary_level(|s| s.mul(), FloatArith::Add)
+    }
+
+    fn mul(&mut self) -> Result<(), String> {
+        self.binary_level(|s| s.unary(), FloatArith::Mul)
+    }
+
+    fn unary(&mut self) -> Result<(), String> {
+        if self.eat(b'-') {
+            self.unary()?;
+            self.out.extend_from_slice(&[0xF2, 0x0F, 0x57, 0xED]); // xorpd xmm5, xmm5
+            self.out.extend_from_slice(&[0xF2, 0x0F, 0x5C, 0xE8]); // subsd xmm5, xmm0
+            self.out.extend_from_slice(&[0x66, 0x0F, 0x28, 0xC5]); // movapd xmm0, xmm5
+            return Ok(());
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        if self.eat(b'(') {
+            self.expr()?;
+            if !self.eat(b')') {
+                return Err("浮点表达式缺少 )".to_string());
+            }
+            return Ok(());
+        }
+        if let Some(name) = self.identifier() {
+            if self.peek() == Some(b'(') {
+                // 返回 double 的函数调用：复用整数调用生成，结果在 eax，再转 double。
+                return self.float_call(&name);
+            }
+            let offset = *self
+                .slots
+                .get(&name)
+                .ok_or_else(|| format!("未定义变量: {name}"))?;
+            let is_float = FLOAT_VARS.with(|s| s.borrow().contains(&name));
+            if is_float {
+                return load_double(self.out, offset);
+            }
+            // int 变量 -> double
+            load_slot(self.out, Reg::Eax, offset)?;
+            emit_int_to_double(self.out);
+            return Ok(());
+        }
+        // 数字：判断有无小数点。
+        self.skip();
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'.')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err("浮点表达式期望数字或变量".to_string());
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
+        if text.contains('.') {
+            let value: f64 = text.parse().map_err(|e| format!("浮点数字无效: {e}"))?;
+            mov_double_imm(self.out, value);
+        } else {
+            let value: i32 = text.parse().map_err(|e| format!("数字无效: {e}"))?;
+            mov_imm(self.out, Reg::Eax, value);
+            emit_int_to_double(self.out);
+        }
+        Ok(())
+    }
+
+    /// 调用返回 double 的函数：按形参类型把 double 实参送入 XMM0..3、
+    /// int 实参送入 RCX/RDX/R8/R9，然后 call。double 返回值留在 xmm0。
+    fn float_call(&mut self, name: &str) -> Result<(), String> {
+        if !self.eat(b'(') {
+            return Err("浮点函数调用缺少 (".to_string());
+        }
+        // 先记录每个实参的源码区间（按顶层逗号切分，括号内的逗号不切）。
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        self.skip();
+        if self.peek() == Some(b')') {
+            self.pos += 1;
+        } else {
+            loop {
+                self.skip();
+                let start = self.pos;
+                let mut depth = 0i32;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    } else if b == b',' && depth == 0 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                ranges.push((start, self.pos));
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                    break;
+                }
+                return Err("浮点函数调用实参后缺少 , 或 )".to_string());
+            }
+        }
+        let argc = ranges.len();
+        if argc > 4 {
+            return Err("浮点函数调用参数最多 4 个".to_string());
+        }
+        let (param_float, ret_float, link) = if let Some(f) = resolve_func(self.funcs, name, argc) {
+            (f.param_float.clone(), f.ret_float, f.link_name.clone())
+        } else {
+            (vec![false; argc], false, name.to_string())
+        };
+
+        let mut gp_stages: Vec<(usize, u8)> = Vec::new();
+        let mut gp_index = 0usize;
+        let mut first_float = false;
+        for (i, (start, end)) in ranges.iter().enumerate() {
+            let is_float = param_float.get(i).copied().unwrap_or(false);
+            if is_float {
+                let saved_pos = self.pos;
+                self.pos = *start;
+                self.expr()?;
+                self.skip();
+                if self.pos != *end {
+                    return Err("浮点调用实参解析不完整".to_string());
+                }
+                self.pos = saved_pos;
+                // Microsoft x64：第 i 个 double 形参走 xmm[i]。
+                // arg0 必须暂存到 xmm6，否则后续实参求值会覆盖 xmm0。
+                if i == 0 {
+                    self.out.extend_from_slice(&[0xF2, 0x0F, 0x10, 0xF0]); // movsd xmm6, xmm0
+                    first_float = true;
+                } else {
+                    let modrm = 0xC0 | ((i as u8) << 3); // movsd xmmN, xmm0
+                    self.out.extend_from_slice(&[0xF2, 0x0F, 0x10, modrm]);
+                }
+            } else {
+                let text = std::str::from_utf8(&self.bytes[*start..*end])
+                    .map_err(|e| e.to_string())?
+                    .trim();
+                emit_runtime_expr(text, self.slots, self.funcs, self.out, self.patches)?;
+                let stage = ARG_TEMP_BASE.saturating_add((gp_index as u8) * 4);
+                if stage > 0x7C {
+                    return Err("浮点调用整数实参过多".to_string());
+                }
+                store_slot(self.out, stage)?;
+                gp_stages.push((gp_index, stage));
+                gp_index += 1;
+            }
+        }
+        // 整数实参最后统一装入 GP 寄存器，避免表达式求值时把 ecx 当暂存覆盖。
+        for (index, stage) in gp_stages {
+            load_param_reg(self.out, index, stage)?;
+        }
+        if first_float {
+            self.out.extend_from_slice(&[0xF2, 0x0F, 0x10, 0xC6]); // movsd xmm0, xmm6
+        }
+        self.out.push(0xE8); // call rel32
+        let imm = self.out.len();
+        self.out.extend_from_slice(&[0, 0, 0, 0]);
+        self.patches.push(Patch {
+            imm_offset: imm,
+            target: PatchTarget::Function(link),
+        });
+        if !ret_float {
+            emit_int_to_double(self.out); // 未知函数按 int 返回处理：eax -> xmm0
+        }
+        Ok(())
+    }
+
+}
+
+/// 生成浮点表达式代码，结果留在 xmm0。
+fn emit_float_expr(
+    text: &str,
+    slots: &HashMap<String, u8>,
+    funcs: &FuncTable,
+    out: &mut Vec<u8>,
+    patches: &mut Vec<Patch>,
+) -> Result<(), String> {
+    let mut parser = FloatExpr {
+        bytes: text.as_bytes(),
+        pos: 0,
+        slots,
+        funcs,
+        patches,
+        out,
+        temp_next: 0x58,
+    };
+    parser.expr()?;
+    parser.skip();
+    if parser.pos != parser.bytes.len() {
+        return Err("浮点表达式有无法识别的内容".to_string());
+    }
+    Ok(())
 }
 
 fn emit_runtime_expr(
@@ -3712,12 +4617,47 @@ fn emit_runtime_expr(
         arg_stage_next: ARG_TEMP_BASE,
         is_cpp: compiling_cpp(),
     };
-    parser.expr()?;
+    parser.comma()?;
     parser.skip();
     if parser.pos != parser.bytes.len() {
         return Err("表达式有无法识别的内容".to_string());
     }
     Ok(())
+}
+
+/// 为多维数组写回计算线性下标，结果留在 eax。
+fn emit_array_linear_index(
+    indices: &[String],
+    dims: &[usize],
+    slots: &HashMap<String, u8>,
+    funcs: &FuncTable,
+    out: &mut Vec<u8>,
+    patches: &mut Vec<Patch>,
+) -> Result<(), String> {
+    if indices.len() != dims.len() {
+        return Err(format!(
+            "数组下标数量不匹配：需要 {} 个，实际 {} 个",
+            dims.len(),
+            indices.len()
+        ));
+    }
+    const LINEAR_SLOT: u8 = 0x74;
+    mov_imm(out, Reg::Eax, 0);
+    store_slot(out, LINEAR_SLOT)?;
+    for (k, idx) in indices.iter().enumerate() {
+        emit_runtime_expr(idx, slots, funcs, out, patches)?; // idx -> eax
+        let stride = array_total(&dims[k + 1..]);
+        load_slot(out, Reg::Ecx, LINEAR_SLOT)?;
+        if stride > 1 {
+            if stride > 0x7F {
+                return Err("数组维度过大".to_string());
+            }
+            out.extend_from_slice(&[0x6B, 0xC9, stride as u8]); // imul ecx, ecx, imm8
+        }
+        out.extend_from_slice(&[0x01, 0xC8]); // add eax, ecx
+        store_slot(out, LINEAR_SLOT)?;
+    }
+    load_slot(out, Reg::Eax, LINEAR_SLOT)
 }
 
 fn gen_stmts(
@@ -3745,6 +4685,38 @@ fn gen_stmts(
                 };
                 values.insert(name.clone(), value);
             }
+            Stmt::PtrDecl { name, init } => {
+                let offset = *slots
+                    .get(name)
+                    .ok_or_else(|| format!("未定义指针: {name}"))?;
+                match init {
+                    Some(expr) => {
+                        emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                        // 取地址表达式把 64 位地址留在 rax，直接存 8 字节。
+                        store_ptr_rax(out, offset)?;
+                    }
+                    None => {
+                        mov_imm(out, Reg::Eax, 0);
+                        store_ptr_rax(out, offset)?;
+                    }
+                }
+                values.insert(name.clone(), 0);
+            }
+            Stmt::FloatDecl { name, init } => {
+                let offset = *slots
+                    .get(name)
+                    .ok_or_else(|| format!("未定义浮点变量: {name}"))?;
+                match init {
+                    Some(expr) => emit_float_expr(expr, slots, funcs, out, patches)?,
+                    None => mov_double_imm(out, 0.0),
+                }
+                store_double(out, offset)?;
+                let value = match init {
+                    Some(expr) => eval_with_vars(expr, values, funcs)?,
+                    None => 0,
+                };
+                values.insert(name.clone(), value);
+            }
             Stmt::ObjDecl { name, class } => {
                 let offset = *slots
                     .get(name)
@@ -3757,26 +4729,67 @@ fn gen_stmts(
                 values.insert(name.clone(), 0);
             }
             Stmt::Assign { name, expr } => {
-                // 数组下标写 a[idx] = expr（idx 常量）
-                if name.ends_with(']') && name.contains('[') {
-                    let lb = name.find('[').unwrap();
-                    let arr = name[..lb].trim();
-                    let idx_text = &name[lb + 1..name.len() - 1];
-                    let base = *slots
-                        .get(arr)
-                        .ok_or_else(|| format!("未定义数组: {arr}"))?;
-                    let index = eval_with_vars(idx_text, values, funcs)?;
-                    if index < 0 {
-                        return Err("数组下标不能为负".to_string());
-                    }
-                    let disp = base + (index as u8) * 4;
-                    if disp > 0x7F {
-                        return Err("数组下标越界（栈偏移过大）".to_string());
-                    }
+                // 解引用写 *p = expr：先算值到 eax，取指针到 rcx，写 [rcx]。
+                if let Some(ptr_name) = name.strip_prefix('*') {
+                    let ptr_name = ptr_name.trim();
+                    let poff = *slots
+                        .get(ptr_name)
+                        .ok_or_else(|| format!("未定义指针: {ptr_name}"))?;
                     emit_runtime_expr(expr, slots, funcs, out, patches)?;
-                    store_slot(out, disp)?; // mov [rsp+disp], eax
-                    let value = eval_with_vars(expr, values, funcs)?;
-                    values.insert(name.clone(), value);
+                    // rax 与 eax 同一寄存器：先保存值，再加载指针到 rcx，最后写回。
+                    const DEREF_SCRATCH: u8 = 0x70;
+                    store_slot(out, DEREF_SCRATCH)?;
+                    load_ptr_rax(out, poff)?; // rax = 指针地址
+                    out.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                    load_slot(out, Reg::Eax, DEREF_SCRATCH)?; // eax = 值
+                    out.extend_from_slice(&[0x89, 0x01]); // mov [rcx], eax
+                    values.insert(name.clone(), eval_with_vars(expr, values, funcs)?);
+                    continue;
+                }
+                // 指针变量赋值 p = &x：取地址表达式已把 64 位地址留在 rax。
+                if PTR_VARS.with(|s| s.borrow().contains(name)) {
+                    let offset = *slots
+                        .get(name)
+                        .ok_or_else(|| format!("未定义指针: {name}"))?;
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                    store_ptr_rax(out, offset)?;
+                    values.insert(name.clone(), 0);
+                    continue;
+                }
+                // double 变量赋值：用 SSE 表达式，结果存 8 字节。
+                if FLOAT_VARS.with(|s| s.borrow().contains(name)) {
+                    let offset = *slots
+                        .get(name)
+                        .ok_or_else(|| format!("未定义浮点变量: {name}"))?;
+                    emit_float_expr(expr, slots, funcs, out, patches)?;
+                    store_double(out, offset)?;
+                    values.insert(name.clone(), eval_with_vars(expr, values, funcs)?);
+                    continue;
+                }
+                // 数组下标写 a[i][j]... = expr：下标可为运行时表达式。
+                if let Some((arr, indices)) = parse_subscript_lvalue(name) {
+                    let dims = ARRAY_DIMS.with(|m| m.borrow().get(&arr).cloned())
+                        .ok_or_else(|| format!("未定义数组: {arr}"))?;
+                    let base = *slots
+                        .get(&arr)
+                        .ok_or_else(|| format!("未定义数组: {arr}"))?;
+                    if base > 0x7F {
+                        return Err("数组基址偏移过大".to_string());
+                    }
+                    const VALUE_SCRATCH: u8 = 0x70;
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                    store_slot(out, VALUE_SCRATCH)?; // 先保存值，避免下标计算覆盖 eax
+                    emit_array_linear_index(&indices, &dims, slots, funcs, out, patches)?;
+                    load_slot(out, Reg::Ecx, VALUE_SCRATCH)?;
+                    out.extend_from_slice(&[0x89, 0x4C, 0x84, base]); // mov [rsp+rax*4+base], ecx
+
+                    let mut key = arr.clone();
+                    for idx in &indices {
+                        let v = eval_with_vars(idx, values, funcs).unwrap_or(0);
+                        key.push_str(&format!("[{v}]"));
+                    }
+                    let value = eval_with_vars(expr, values, funcs).unwrap_or(0);
+                    values.insert(key, value);
                     continue;
                 }
                 if let Some((obj, field)) = parse_member_ref(name) {
@@ -3799,8 +4812,30 @@ fn gen_stmts(
                 emit_runtime_expr(expr, slots, funcs, out, patches)?;
             }
             Stmt::Return(expr) => {
-                emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                if CURRENT_IS_FLOAT.with(|c| c.get()) {
+                    emit_float_expr(expr, slots, funcs, out, patches)?;
+                } else {
+                    emit_runtime_expr(expr, slots, funcs, out, patches)?;
+                }
                 emit_epilogue(out);
+            }
+            Stmt::Label(name) => {
+                // 记录标签在当前函数代码中的偏移，供 goto 回填。
+                LABEL_DEFS.with(|m| {
+                    m.borrow_mut().insert(name.clone(), out.len());
+                });
+            }
+            Stmt::Goto(name) => {
+                // 生成 jmp rel32 占位，函数生成结束后按标签名统一回填。
+                out.push(0xE9);
+                let imm = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                let idx = patches.len();
+                patches.push(Patch {
+                    imm_offset: imm,
+                    target: PatchTarget::Local(0),
+                });
+                LABEL_GOTOS.with(|g| g.borrow_mut().push((name.clone(), idx)));
             }
             Stmt::Break | Stmt::Continue => {
                 // 生成一条 jmp rel32 占位，稍后由最近的循环回填目标。
@@ -4124,17 +5159,17 @@ fn gen_stmts(
                 }
                 // switch 内的 continue 没有意义（不是循环），若出现则忽略目标。
             }
-            Stmt::ArrayDecl { name, size } => {
+            Stmt::ArrayDecl { name, dims } => {
                 let base = *slots
                     .get(name)
                     .ok_or_else(|| format!("未定义数组: {name}"))?;
-                // 栈上数组元素清零
-                for i in 0..*size {
+                // 多维数组按行优先线性化，栈上连续清零。
+                for i in 0..array_total(dims) {
                     mov_imm(out, Reg::Eax, 0);
                     store_slot(out, base + (i as u8) * 4)?;
                 }
-                for i in 0..*size {
-                    values.insert(format!("{name}[{i}]"), 0);
+                for key in array_element_keys(name, dims) {
+                    values.insert(key, 0);
                 }
             }
             Stmt::Block(inner) => {
@@ -4173,6 +5208,12 @@ fn compile_function(
     set_local_objects(HashMap::new());
     THIS_SLOT.with(|s| s.set(None));
     CURRENT_CLASS.with(|c| *c.borrow_mut() = func.class_name.clone());
+    LABEL_DEFS.with(|m| m.borrow_mut().clear());
+    LABEL_GOTOS.with(|g| g.borrow_mut().clear());
+    PTR_VARS.with(|s| s.borrow_mut().clear());
+    ARRAY_DIMS.with(|s| s.borrow_mut().clear());
+    FLOAT_VARS.with(|s| s.borrow_mut().clear());
+    CURRENT_IS_FLOAT.with(|c| c.set(func.ret_float));
 
     // 局部变量与形参统一分配栈槽，从 shadow space 之后开始。
     let mut slots = HashMap::new();
@@ -4191,9 +5232,19 @@ fn compile_function(
         if slots.contains_key(param) {
             return Err(format!("形参重复: {param}"));
         }
-        spill_param_reg(out, index + param_reg_base, next_offset)?; // rcx/rdx/r8/r9
-        slots.insert(param.clone(), next_offset);
-        next_offset += 4;
+        let is_float = func.param_float.get(index).copied().unwrap_or(false);
+        if is_float {
+            spill_xmm_param(out, index, next_offset)?; // xmm0..3 -> 8 字节槽
+            FLOAT_VARS.with(|s| {
+                s.borrow_mut().insert(param.clone());
+            });
+            slots.insert(param.clone(), next_offset);
+            next_offset += 8;
+        } else {
+            spill_param_reg(out, index + param_reg_base, next_offset)?; // rcx/rdx/r8/r9
+            slots.insert(param.clone(), next_offset);
+            next_offset += 4;
+        }
     }
     collect_slots(&func.body, &mut slots, &mut next_offset)?;
 
@@ -4207,6 +5258,14 @@ fn compile_function(
     // 代码生成阶段也需要形参/局部变量的编译期值（如 `this->x = this->x + 参数`）。
     let mut values = sim_values.clone();
     gen_stmts(&func.body, &mut values, &slots, funcs, out, global_patches)?;
+
+    // 回填本函数所有 goto：按标签名查定义偏移，未定义则报错。
+    let gotos = LABEL_GOTOS.with(|g| std::mem::take(&mut *g.borrow_mut()));
+    for (name, idx) in gotos {
+        let target = LABEL_DEFS.with(|m| m.borrow().get(&name).copied());
+        let target = target.ok_or_else(|| format!("goto 指向未定义的标签: {name}"))?;
+        global_patches[idx].target = PatchTarget::Local(target);
+    }
 
     // 兜底出口：正常落到函数末尾时返回模拟得到的值。
     mov_imm(out, Reg::Eax, return_value);
@@ -4320,6 +5379,8 @@ fn compile_body_for_test(body: &str, out: &mut Vec<u8>) -> Result<i32, String> {
         name: "main".to_string(),
         params: Vec::new(),
         body: parse_stmts(body.as_bytes(), &mut 0usize)?,
+        ret_float: false,
+        param_float: Vec::new(),
         link_name: "main".to_string(),
         is_static: true,
         class_name: None,
@@ -4818,6 +5879,61 @@ mod tests {
     }
 
     #[test]
+    fn pointer_read_write_and_retarget_compiles() {
+        let src = "int main(void){ int x; int y; int *p; x = 2; y = 8; \
+                   p = &x; *p = *p + 1; p = &y; *p = *p + 1; return x + y; }";
+        let mut out = Vec::new();
+        assert!(compile_body_for_test(
+            "int x; int y; int *p; x = 2; y = 8; p = &x; *p = *p + 1; p = &y; *p = *p + 1; return x + y;",
+            &mut out,
+        )
+        .is_ok());
+        assert!(parse_functions(src).is_ok());
+    }
+
+    #[test]
+    fn goto_and_label_parse_and_compile() {
+        let body = "int i; i = 0; loop: i = i + 1; if (i < 3) goto loop; return i;";
+        let stmts = parse_stmts(body.as_bytes(), &mut 0usize).unwrap();
+        assert!(stmts.iter().any(|s| matches!(s, Stmt::Label(n) if n == "loop")));
+        // goto 位于 if 的 then 分支内，递归检查。
+        fn has_goto(stmts: &[Stmt]) -> bool {
+            stmts.iter().any(|s| match s {
+                Stmt::Goto(n) => n == "loop",
+                Stmt::If { then, els, .. } => {
+                    has_goto(then) || els.as_ref().is_some_and(|v| has_goto(v))
+                }
+                _ => false,
+            })
+        }
+        assert!(has_goto(&stmts));
+        let mut out = Vec::new();
+        assert!(compile_body_for_test(body, &mut out).is_ok());
+    }
+
+    #[test]
+    fn recursion_compiles_and_simulates() {
+        let src = "int fact(int n){ if (n <= 1) return 1; return n * fact(n - 1); } \
+                   int main(void){ return fact(5); }";
+        let funcs = parse_functions(src).unwrap();
+        let mut table: FuncTable = HashMap::new();
+        for f in funcs {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let args = vec![5];
+        assert_eq!(call_function("fact", &args, &table, 0).unwrap(), 120);
+        let obj = compile_object(src, &table, false).unwrap();
+        assert!(!obj.text.is_empty());
+    }
+
+    #[test]
+    fn comma_expression_evaluates_left_to_right() {
+        assert_eq!(eval_expr("1, 2, 3").unwrap(), 3);
+        assert_eq!(eval_expr("(1, 4) + 2").unwrap(), 6);
+        assert_eq!(eval_expr("1 ? 2, 3 : 4").unwrap(), 3);
+    }
+
+    #[test]
     fn evaluates_new_operators_at_compile_time() {
         // 取模、按位、移位、比较、逻辑、一元非/取反
         assert_eq!(eval_expr("17 % 5").unwrap(), 2);
@@ -5303,5 +6419,53 @@ mod tests {
         assert_eq!(eval_with_vars("true", &vars, &funcs).unwrap(), 1);
         assert_eq!(eval_with_vars("false", &vars, &funcs).unwrap(), 0);
         assert_eq!(eval_with_vars("true + true + false", &vars, &funcs).unwrap(), 2);
+    }
+
+    #[test]
+    fn double_arithmetic_and_varargs_compile() {
+        let src = strip_comments(
+            "double add(double x, double y){ return x + y; } \
+             int main(void){ double a; a = 1.5; printf(\"%f\\n\", add(a, 2.25)); return 0; }",
+        );
+        let parsed = parse_functions(&src).unwrap();
+        let add = parsed.iter().find(|f| f.name == "add").expect("应解析 add");
+        assert!(add.ret_float, "add 应返回 double");
+        assert_eq!(add.param_float, vec![true, true]);
+        assert_eq!(printf_specifiers(b"%f\n"), vec![true]);
+
+        let mut table: FuncTable = HashMap::new();
+        for f in parsed {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let obj = compile_object(&src, &table, false).unwrap();
+        assert!(
+            obj.text.windows(4).any(|w| w == [0xF2, 0x0F, 0x58, 0xC5]),
+            "应生成 addsd xmm0, xmm5"
+        );
+    }
+
+    #[test]
+    fn multidim_array_linearized_row_major() {
+        let src = strip_comments(
+            "int main(void){ int a[2][3]; int i; int j; a[0][2]=7; i=1; j=1; \
+             a[i][j]=a[i][j]+1; return a[0][2]+a[i][j]; }",
+        );
+        let parsed = parse_functions(&src).unwrap();
+        assert!(parsed[0].body.iter().any(|s| matches!(
+            s,
+            Stmt::ArrayDecl { name, dims } if name == "a" && dims.as_slice() == [2, 3]
+        )));
+        assert_eq!(array_total(&[2, 3]), 6);
+        assert_eq!(array_element_keys("a", &[2, 3]).len(), 6);
+
+        let mut table: FuncTable = HashMap::new();
+        for f in parsed {
+            table.entry(f.name.clone()).or_default().push(f);
+        }
+        let obj = compile_object(&src, &table, false).unwrap();
+        assert!(
+            obj.text.windows(3).any(|w| w == [0x6B, 0xC9, 0x03]),
+            "二维 [2][3] 应生成 imul ecx, 3（行优先 stride）"
+        );
     }
 }
