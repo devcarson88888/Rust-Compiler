@@ -1,0 +1,70 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "RCL: 编译当前文件",
+      "type": "process",
+      "command": "${workspaceFolder}/target/release/rcl.exe",
+      "args": [
+        "-nologo",
+        "-I",
+        "${workspaceFolder}/include",
+        "${file}",
+        "-Fe${fileDirname}/${fileBasenameNoExtension}.exe"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "detail": "用 RCL 编译当前 .c / .cpp，生成同名 exe（Ctrl+Shift+B）"
+    },
+    {
+      "label": "RCL: 编译并运行当前文件",
+      "dependsOn": ["RCL: 编译当前文件"],
+      "dependsOrder": "sequence",
+      "type": "process",
+      "command": "${fileDirname}/${fileBasenameNoExtension}.exe",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "detail": "先编译当前文件，再运行生成的 exe"
+    },
+    {
+      "label": "RCL: 重建编译器 (cargo build --release)",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--release"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": ["$rustc"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "detail": "从 src/main.rs 重新构建 target/release/rcl.exe"
+    },
+    {
+      "label": "RCL: 编译全部样例 (make all)",
+      "type": "shell",
+      "command": "make all",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "detail": "用 GNU make 编译 examples/ 下全部 C / C++ 样例"
+    }
+  ]
+}

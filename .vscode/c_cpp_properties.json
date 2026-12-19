@@ -1,0 +1,17 @@
+{
+  "configurations": [
+    {
+      "name": "RCL",
+      "includePath": [
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/examples"
+      ],
+      "defines": [],
+      "cStandard": "c11",
+      "cppStandard": "c++11",
+      "intelliSenseMode": "windows-msvc-x64",
+      "compilerPath": ""
+    }
+  ],
+  "version": 4
+}

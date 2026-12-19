@@ -220,7 +220,24 @@ build/
 
 ---
 
-## 6. 目录结构
+## 6. VS Code 集成
+
+仓库自带 `.vscode/` 配置，直接用 VS Code 打开 `rcl/` 文件夹即可：
+
+- **Ctrl+Shift+B**：把当前 `.c` / `.cpp` 用 RCL 编译成同名 exe（默认构建任务 `RCL: 编译当前文件`）。
+- **F5**：编译并运行当前文件（需安装 VS Code 的 **C/C++ 扩展**提供 `cppvsdbg`；RCL 生成的 PE 无调试符号，因此只能运行、不能源码级断点调试）。
+- 命令面板 → `Tasks: Run Task` 还可选择：
+  - `RCL: 编译并运行当前文件` — 不依赖调试扩展，直接编译后运行。
+  - `RCL: 重建编译器 (cargo build --release)` — 从 `src/main.rs` 重建 `rcl.exe`。
+  - `RCL: 编译全部样例 (make all)` — 需系统 PATH 有 GNU make。
+
+配置用 `"type": "process"` 直接启动 `rcl.exe`，避开 Git Bash / cmd 对 `/Fe...` 参数的路径改写。`c_cpp_properties.json` 已把 `include/` 加进 IntelliSense 搜索路径，编辑时不再对 `stdio.h` 报错。
+
+> 若把 `rcl.exe` 单独拷到别处使用，记得一并带上 `include/`，或在任务的 `-I` 参数里指向实际头文件目录。
+
+---
+
+## 7. 目录结构
 
 ```
 rcl/
@@ -233,6 +250,7 @@ rcl/
 │   ├── allfeatures.c    # C 语法综合示例，退出码 81
 │   ├── allfeatures2.c   # 逗号/递归/goto/指针/浮点/多维数组，退出码 149
 │   └── cppdemo.cpp      # 对象/this/static 示例 (C++)
+├── .vscode/             # VS Code 集成：tasks.json / launch.json / c_cpp_properties.json
 ├── Makefile             # make all：编译全部 C/C++ 样例（GNU make）
 ├── ROADMAP.md           # 阶段规划与完成状态
 ├── Cargo.toml
@@ -243,6 +261,6 @@ rcl/
 
 ---
 
-## 7. 许可证
+## 8. 许可证
 
 头文件来自 mingw-w64，属公共领域，见 `include/DISCLAIMER.PD` 与 `include/DISCLAIMER`。RCL 本身代码按仓库协议使用。

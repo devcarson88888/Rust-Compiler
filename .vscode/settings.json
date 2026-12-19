@@ -1,0 +1,12 @@
+{
+  "files.associations": {
+    "*.c": "c",
+    "*.cpp": "cpp"
+  },
+  "C_Cpp.default.includePath": [
+    "${workspaceFolder}/include"
+  ],
+  "C_Cpp.default.cStandard": "c11",
+  "C_Cpp.default.cppStandard": "c++11",
+  "C_Cpp.default.intelliSenseMode": "windows-msvc-x64"
+}
